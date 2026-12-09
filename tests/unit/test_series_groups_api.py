@@ -1,0 +1,86 @@
+# -*- coding: utf-8 -*-
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Unit tests for server-side library series grouping helpers."""
+from pathlib import Path
+import importlib.util
+
+import pytest
+
+
+def _load_module():
+    path = Path(__file__).resolve().parents[2] / "cps" / "series_grouping.py"
+    spec = importlib.util.spec_from_file_location("cwng_series_grouping", path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(module)
+    return module
+
+
+_MOD = _load_module()
+build_grouped_entries = _MOD.build_grouped_entries
+slice_grouped_entries = _MOD.slice_grouped_entries
+
+
+@pytest.mark.unit
+def test_groups_books_across_full_result_set_and_preserves_order():
+    rows = [
+        (10, 1, "Dune"),
+        (11, None, None),
+        (12, 2, "Foundation"),
+        (13, 1, "Dune"),
+        (14, None, ""),
+        (15, 1, "Dune"),
+        (16, 2, "Foundation"),
+    ]
+    entries, total_books = build_grouped_entries(rows)
+
+    assert total_books == 7
+    assert entries == [
+        {"kind": "series", "series_id": 1, "name": "Dune", "book_count": 3},
+        {"kind": "book", "book_id": 11},
+        {"kind": "series", "series_id": 2, "name": "Foundation", "book_count": 2},
+        {"kind": "book", "book_id": 14},
+    ]
+
+
+@pytest.mark.unit
+def test_deduplicates_repeated_book_rows_without_inflating_counts():
+    rows = [
+        (20, 5, "Expanse"),
+        (20, 5, "Expanse"),
+        (21, 5, "Expanse"),
+        (22, None, None),
+        (22, None, None),
+    ]
+    entries, total_books = build_grouped_entries(rows)
+
+    assert total_books == 3
+    assert entries == [
+        {"kind": "series", "series_id": 5, "name": "Expanse", "book_count": 2},
+        {"kind": "book", "book_id": 22},
+    ]
+
+
+@pytest.mark.unit
+def test_whitespace_series_name_treated_as_standalone():
+    rows = [
+        (30, 9, "   "),
+        (31, None, "Orphan"),
+    ]
+    entries, total_books = build_grouped_entries(rows)
+
+    assert total_books == 2
+    assert entries == [
+        {"kind": "book", "book_id": 30},
+        {"kind": "book", "book_id": 31},
+    ]
+
+
+@pytest.mark.unit
+def test_slice_grouped_entries_paginates_cleanly():
+    entries = [{"kind": "book", "book_id": idx} for idx in range(1, 6)]
+
+    assert slice_grouped_entries(entries, 1, 2) == entries[0:2]
+    assert slice_grouped_entries(entries, 2, 2) == entries[2:4]
+    assert slice_grouped_entries(entries, 3, 2) == entries[4:5]
+    assert slice_grouped_entries(entries, 4, 2) == []

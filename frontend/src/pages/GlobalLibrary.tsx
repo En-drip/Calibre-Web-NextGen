@@ -4,12 +4,12 @@ import { Search } from 'lucide-react';
 import { Link, useLocation, useSearch } from 'wouter';
 import { BookCard } from '../components/BookCard';
 import { LibraryGroupingToggle } from '../components/LibraryGroupingToggle';
-import { SeriesGroupedBooks } from '../components/SeriesGroupedBooks';
+import { ServerSeriesGroupedBooks } from '../components/SeriesGroupedBooks';
 import { EmptyState } from '../components/EmptyState';
 import { Spinner, SpinnerCentered } from '../components/Spinner';
-import { ApiError, type Book } from '../lib/api';
+import { ApiError, type Book, type GroupedLibraryEntry } from '../lib/api';
 import { useAnnouncer } from '../lib/a11y/announcer';
-import { useAddToMyLibrary, useGlobalLibrary, useMe } from '../lib/queries';
+import { useAddToMyLibrary, useGlobalLibrary, useGroupedLibrary, useMe } from '../lib/queries';
 import { usePersistentBool } from '../lib/usePersistentBool';
 import { useCatalogDensity } from '../lib/catalogDensity';
 import { useCardActionsHidden } from '../lib/useCardActionsHidden';
@@ -24,6 +24,16 @@ function appendUnique(previous: Book[], incoming: Book[]) {
   const byId = new Map(previous.map((book) => [book.id, book]));
   incoming.forEach((book) => byId.set(book.id, book));
   return [...byId.values()];
+}
+
+function groupedEntryKey(entry: GroupedLibraryEntry): string {
+  return entry.kind === 'series' ? `series:${entry.series_id}` : `book:${entry.book.id}`;
+}
+
+function appendUniqueEntries(previous: GroupedLibraryEntry[], incoming: GroupedLibraryEntry[]) {
+  const byKey = new Map(previous.map((entry) => [groupedEntryKey(entry), entry]));
+  incoming.forEach((entry) => byKey.set(groupedEntryKey(entry), entry));
+  return [...byKey.values()];
 }
 
 export function GlobalLibrary() {
@@ -45,8 +55,12 @@ export function GlobalLibrary() {
   const [shelfBadgesHidden] = useShelfBadgesHidden();
   const [page, setPage] = useState(1);
   const [books, setBooks] = useState<Book[]>([]);
+  const [groupedEntries, setGroupedEntries] = useState<GroupedLibraryEntry[]>([]);
   const filter = onlyMissing ? 'not_in_my_library' : 'all';
-  const listing = useGlobalLibrary({ page, search, sort, filter });
+  const flatListing = useGlobalLibrary({ page, search, sort, filter, enabled: !groupBySeries });
+  const groupedListing = useGroupedLibrary({
+    scope: 'global', page, perPage: 24, search, sort, filter, enabled: groupBySeries,
+  });
   const add = useAddToMyLibrary();
 
   useEffect(() => {
@@ -56,30 +70,47 @@ export function GlobalLibrary() {
   useEffect(() => {
     setPage(1);
     setBooks([]);
+    setGroupedEntries([]);
     const params = new URLSearchParams();
     if (onlyMissing) params.set('scope', 'unowned');
     if (search) params.set('q', search);
     const suffix = params.toString();
     window.history.replaceState(null, '', `${window.location.pathname}${suffix ? `?${suffix}` : ''}`);
-  }, [onlyMissing, search, sort]);
+  }, [onlyMissing, search, sort, groupBySeries]);
 
   useEffect(() => {
-    if (!listing.data || listing.isPlaceholderData) return;
-    setBooks((current) => page === 1 ? listing.data!.items : appendUnique(current, listing.data!.items));
-  }, [listing.data, listing.isPlaceholderData, page]);
+    if (groupBySeries || !flatListing.data || flatListing.isPlaceholderData) return;
+    setBooks((current) => page === 1 ? flatListing.data!.items : appendUnique(current, flatListing.data!.items));
+  }, [groupBySeries, flatListing.data, flatListing.isPlaceholderData, page]);
 
   useEffect(() => {
-    if (!listing.data || listing.isPlaceholderData || listing.data.sort_persistable === false
-        || !listing.data.sort || listing.data.sort === sort) return;
-    setSort(listing.data.sort);
-  }, [listing.data, listing.isPlaceholderData, sort]);
+    if (!groupBySeries || !groupedListing.data || groupedListing.isPlaceholderData) return;
+    setGroupedEntries((current) => page === 1
+      ? groupedListing.data!.entries
+      : appendUniqueEntries(current, groupedListing.data!.entries));
+  }, [groupBySeries, groupedListing.data, groupedListing.isPlaceholderData, page]);
+
+  const activeData = groupBySeries ? groupedListing.data : flatListing.data;
+  const activeError = groupBySeries ? groupedListing.error : flatListing.error;
+  const activeLoading = groupBySeries ? groupedListing.isLoading : flatListing.isLoading;
+  const activeFetching = groupBySeries ? groupedListing.isFetching : flatListing.isFetching;
+  const activePlaceholder = groupBySeries ? groupedListing.isPlaceholderData : flatListing.isPlaceholderData;
+
+  useEffect(() => {
+    if (!activeData || activePlaceholder || activeData.sort_persistable === false
+        || !activeData.sort || activeData.sort === sort) return;
+    setSort(activeData.sort);
+  }, [activeData, activePlaceholder, sort]);
 
   if (me?.library_mode === 'monolibrary') return <SpinnerCentered size={40} />;
 
-  const denied = listing.error instanceof ApiError && listing.error.status === 403;
-  const total = listing.data?.total ?? 0;
-  const hasMore = books.length < total;
-  const customColumns = selectedCustomColumns(listing.data?.custom_column_definitions, me);
+  const denied = activeError instanceof ApiError && activeError.status === 403;
+  const total = groupBySeries ? (groupedListing.data?.total_books ?? 0) : (flatListing.data?.total ?? 0);
+  const hasMore = groupBySeries
+    ? groupedEntries.length < (groupedListing.data?.total ?? 0)
+    : books.length < (flatListing.data?.total ?? 0);
+  const hasItems = groupBySeries ? groupedEntries.length > 0 : books.length > 0;
+  const customColumns = selectedCustomColumns(activeData?.custom_column_definitions, me);
   const sortOptions = [
     { value: 'recent', label: t('Recent') },
     { value: 'ratingdesc', label: t('Your rating, highest first') },
@@ -88,7 +119,7 @@ export function GlobalLibrary() {
     { value: 'old', label: t('Oldest') },
     { value: 'abc', label: t('Title A–Z') },
     { value: 'authaz', label: t('Author A–Z') },
-    ...(listing.data?.custom_sort_options ?? []),
+    ...(activeData?.custom_sort_options ?? []),
   ];
 
   const addBook = (book: Book) => add.mutate(book.id, {
@@ -117,7 +148,7 @@ export function GlobalLibrary() {
       <p className={styles.intro}>{t('The whole archive. Add books to your library from here.')}</p>
 
       <div className={catalogStyles.toolbar}>
-        <BookListExport disabled={listing.isLoading || listing.isPlaceholderData || !!listing.error} source={{ source: 'global', params: { search, sort, filter } }} />
+        <BookListExport disabled={activeLoading || activePlaceholder || !!activeError} source={{ source: 'global', params: { search, sort, filter } }} />
         <LibraryGroupingToggle grouped={groupBySeries} onChange={setGroupBySeries} />
 
         <div className={styles.scope} role="group" aria-label={t('Library scope')}>
@@ -137,13 +168,13 @@ export function GlobalLibrary() {
         </select>
       </div>
 
-      {listing.isLoading && books.length === 0 ? (
+      {activeLoading && !hasItems ? (
         <div className={`${catalogStyles.grid} ${catalogStyles[`density_${density}`]}`}><div className={catalogStyles.gridLoading}><SpinnerCentered size={36} /></div></div>
       ) : denied ? (
         <EmptyState message={t("You don't have access to the global library. Ask an administrator to grant it.")} />
-      ) : listing.error ? (
-        <EmptyState message={listing.error instanceof Error ? listing.error.message : t('Failed to load books.')} />
-      ) : books.length === 0 ? (
+      ) : activeError ? (
+        <EmptyState message={activeError instanceof Error ? activeError.message : t('Failed to load books.')} />
+      ) : !hasItems ? (
         <EmptyState message={onlyMissing
           ? t('Every book here is already in your library.')
           : t('No books here.')} />
@@ -151,16 +182,21 @@ export function GlobalLibrary() {
         <>
           <div className={`${catalogStyles.grid} ${catalogStyles[`density_${density}`]}`} data-testid="global-library-grid">
             {groupBySeries ? (
-              <SeriesGroupedBooks books={books}
+              <ServerSeriesGroupedBooks
+                entries={groupedEntries}
+                scope="global"
+                search={search}
+                filter={filter}
                 groupClassName={catalogStyles.seriesGroup}
                 groupBooksClassName={catalogStyles.seriesGroupBooks}
-                renderBook={renderBook} />
+                renderBook={renderBook}
+              />
             ) : books.map(renderBook)}
           </div>
           {hasMore && <div className={catalogStyles.loadMore}>
-            <button type="button" className={catalogStyles.loadMoreButton} disabled={listing.isFetching}
+            <button type="button" className={catalogStyles.loadMoreButton} disabled={activeFetching}
               onClick={() => setPage((current) => current + 1)}>{t('Load more')}</button>
-            {listing.isFetching && <span className={catalogStyles.loadMoreStatus} role="status"><Spinner size={16} />{t('Loading…')}</span>}
+            {activeFetching && <span className={catalogStyles.loadMoreStatus} role="status"><Spinner size={16} />{t('Loading…')}</span>}
           </div>}
         </>
       )}

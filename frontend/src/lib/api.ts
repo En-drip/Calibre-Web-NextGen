@@ -340,6 +340,30 @@ export interface BooksPage {
   custom_column_definitions?: ListCustomColumnDefinition[];
 }
 
+export type GroupedLibraryEntry =
+  | { kind: 'series'; series_id: number; name: string; book_count: number }
+  | { kind: 'book'; book: Book };
+
+export interface GroupedLibraryPage {
+  entries: GroupedLibraryEntry[];
+  page: number;
+  per_page: number;
+  total: number;
+  total_books: number;
+  sort?: string;
+  sort_persistable?: boolean;
+  custom_sort_options?: { value: string; label: string }[];
+  custom_column_definitions?: ListCustomColumnDefinition[];
+  library_mode?: 'monolibrary' | 'personal_library';
+  filter?: string;
+}
+
+export interface GroupedSeriesBooksResponse {
+  series_id: number;
+  items: Book[];
+  total: number;
+}
+
 /** One browsable custom column (tag-like: text/enumeration datatype).
  *  `hierarchical` marks columns whose stored values form a Calibre-style
  *  dotted hierarchy (e.g. `Computers.DB.Oracle`) — those render as a tree.

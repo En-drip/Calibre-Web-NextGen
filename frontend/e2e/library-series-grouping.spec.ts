@@ -24,11 +24,50 @@ function orderedFixture(items: ListedBook[]): ListedBook[] | null {
   ];
 }
 
-async function interceptListing(page: Page, endpoint: 'books' | 'global', books: ListedBook[]) {
-  const pattern = endpoint === 'books'
-    ? '**/api/v1/books?*'
-    : '**/api/v1/library/global?*';
-  await page.route(pattern, async (route) => {
+async function interceptListings(page: Page, scope: 'my' | 'global', books: ListedBook[]) {
+  const seriesId = 9001;
+  let seriesRequests = 0;
+
+  await page.route('**/api/v1/library/grouped?*', async (route) => {
+    const url = new URL(route.request().url());
+    if (url.searchParams.get('scope') !== scope) {
+      await route.continue();
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      json: {
+        entries: [
+          { kind: 'series', series_id: seriesId, name: 'E2E Ordered Series', book_count: 2 },
+          { kind: 'book', book: books[2] },
+        ],
+        page: 1,
+        per_page: 24,
+        total: 2,
+        total_books: books.length,
+        sort: 'new',
+        sort_persistable: true,
+        filter: 'all',
+      },
+    });
+  });
+
+  await page.route(`**/api/v1/library/grouped/series/${seriesId}?*`, async (route) => {
+    seriesRequests += 1;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      json: {
+        series_id: seriesId,
+        items: [books[1], books[0]],
+        total: 2,
+      },
+    });
+  });
+
+  const flatPattern = scope === 'my' ? '**/api/v1/books?*' : '**/api/v1/library/global?*';
+  await page.route(flatPattern, async (route) => {
     const response = await route.fetch();
     const payload = await response.json();
     await route.fulfill({
@@ -36,21 +75,31 @@ async function interceptListing(page: Page, endpoint: 'books' | 'global', books:
       json: { ...payload, items: books, page: 1, per_page: books.length, total: books.length },
     });
   });
+
+  return () => seriesRequests;
 }
 
-async function expectOrderedGroup(page: Page, gridTestId: string, fixture: ListedBook[]) {
+async function expectLazyOrderedGroup(
+  page: Page,
+  gridTestId: string,
+  fixture: ListedBook[],
+  getSeriesRequests: () => number,
+) {
   const group = page.getByTestId(gridTestId).getByTestId('series-group');
   await expect(group).toHaveCount(1);
   await expect(group.locator('summary')).toContainText('E2E Ordered Series');
   expect(await group.evaluate((details) => (details as HTMLDetailsElement).open)).toBe(false);
+  expect(getSeriesRequests()).toBe(0);
+
   await group.locator('summary').click();
   const bookLinks = group.locator('a[aria-label^="Open details for"]');
   await expect(bookLinks).toHaveCount(2);
+  expect(getSeriesRequests()).toBe(1);
   await expect(bookLinks.nth(0)).toHaveAttribute('href', new RegExp(`/book/${fixture[1].id}$`));
   await expect(bookLinks.nth(1)).toHaveAttribute('href', new RegExp(`/book/${fixture[0].id}$`));
 }
 
-test('My Library groups series by default, keeps unseries books, and remembers flat mode', async ({ page }) => {
+test('My Library groups series server-side by default, lazy-loads on expand, and remembers flat mode', async ({ page }) => {
   const me = await page.request.get('/api/v1/auth/me').then((response) => response.json());
   test.skip(me.library_mode !== 'personal_library', 'My Library is available only in personal-library mode');
   const response = await page.request.get('/api/v1/books?per_page=500&sort=new');
@@ -61,12 +110,12 @@ test('My Library groups series by default, keeps unseries books, and remembers f
     return;
   }
 
-  await interceptListing(page, 'books', fixture);
+  const getSeriesRequests = await interceptListings(page, 'my', fixture);
   await page.addInitScript(() => localStorage.removeItem('cwng:library-group-by-series-v1'));
   await page.goto('/app');
   const toggle = page.getByTestId('library-grouping-toggle');
   await expect(toggle.getByRole('button', { name: 'By series' })).toHaveAttribute('aria-pressed', 'true');
-  await expectOrderedGroup(page, 'catalog-grid', fixture);
+  await expectLazyOrderedGroup(page, 'catalog-grid', fixture, getSeriesRequests);
   await expect(page.getByRole('link', { name: `Open details for ${fixture[2].title}`, exact: true })).toBeVisible();
 
   await toggle.getByRole('button', { name: 'Flat list' }).click();
@@ -77,7 +126,7 @@ test('My Library groups series by default, keeps unseries books, and remembers f
   await expect(page.getByRole('button', { name: 'Flat list' })).toHaveAttribute('aria-pressed', 'true');
 });
 
-test('Global Library can group the full archive independently of its membership filter', async ({ page }) => {
+test('Global Library groups the full archive server-side and lazy-loads series members', async ({ page }) => {
   const me = await page.request.get('/api/v1/auth/me').then((response) => response.json());
   test.skip(me.library_mode !== 'personal_library' || !me.role?.browse_global,
     'Global Library requires personal-library mode and browse permission');
@@ -91,12 +140,12 @@ test('Global Library can group the full archive independently of its membership 
     return;
   }
 
-  await interceptListing(page, 'global', fixture);
+  const getSeriesRequests = await interceptListings(page, 'global', fixture);
   await page.addInitScript(() => localStorage.removeItem('cwng:library-group-by-series-v1'));
   await page.goto('/app/global');
   const toggle = page.getByTestId('library-grouping-toggle');
   await expect(toggle.getByRole('button', { name: 'By series' })).toHaveAttribute('aria-pressed', 'true');
-  await expectOrderedGroup(page, 'global-library-grid', fixture);
+  await expectLazyOrderedGroup(page, 'global-library-grid', fixture, getSeriesRequests);
 
   await toggle.getByRole('button', { name: 'Flat list' }).click();
   await expect(page.getByTestId('global-library-grid').getByTestId('series-group')).toHaveCount(0);

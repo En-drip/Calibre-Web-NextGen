@@ -27,7 +27,7 @@ import type {
   SearchOptions, AdvancedSearchParams, AdvSearchResult, Account, ProfileUpdate,
   BookMetadata, MetadataUpdate, UploadResult, AdminUser, AboutInfo, TaskItem, AuthConfig,
   NoticeInbox, KoboTwoWaySettings, KoboTwoWayBookState, KoboTwoWayUpdate,
-  GlobalLibraryPage, LibraryModePayload, LibraryRemovalImpact, DeliveryDevice,
+  GlobalLibraryPage, GroupedLibraryPage, GroupedSeriesBooksResponse, LibraryModePayload, LibraryRemovalImpact, DeliveryDevice,
   DeviceDeliveryResult, MyLibraryIntroState,
   KoboSyncToken, KoreaderPairRequest,
   CcColumnsPage, CcTree, CcBooksPage, CcValueWriteResult,
@@ -379,6 +379,7 @@ export interface GlobalLibraryQuery {
   search?: string;
   sort?: string;
   filter?: 'all' | 'not_in_my_library';
+  enabled?: boolean;
 }
 
 export function useGlobalLibrary(q: GlobalLibraryQuery) {
@@ -391,19 +392,92 @@ export function useGlobalLibrary(q: GlobalLibraryQuery) {
     queryKey: ['global-library', q.page, q.perPage ?? 24, q.search ?? '', q.sort ?? 'new', q.filter ?? 'all'],
     queryFn: () => apiGet<GlobalLibraryPage>(`/api/v1/library/global?${params.toString()}`),
     placeholderData: keepPreviousData,
+    enabled: q.enabled ?? true,
+    retry: false,
+  });
+}
+
+export interface GroupedLibraryQuery {
+  scope: 'my' | 'global';
+  page: number;
+  perPage?: number;
+  search?: string;
+  sort?: string;
+  filter?: string;
+  showHidden?: boolean;
+  enabled?: boolean;
+}
+
+export function useGroupedLibrary(q: GroupedLibraryQuery) {
+  const revision = useLibraryRevision();
+  const me = useMe().data;
+  const {
+    scope, page, perPage = 24, search = '', sort = 'new', filter = 'all',
+    showHidden = false, enabled = true,
+  } = q;
+  const params = new URLSearchParams({
+    scope,
+    page: String(page),
+    per_page: String(perPage),
+    sort,
+    filter,
+  });
+  if (search) params.set('search', search);
+  if (scope === 'my' && showHidden) params.set('show_hidden', '1');
+  return useQuery<GroupedLibraryPage>({
+    queryKey: [
+      'grouped-library', scope, page, perPage, search, sort, filter,
+      scope === 'my' && showHidden, me?.id, me?.library_mode, revision,
+    ],
+    queryFn: ({ signal }) => apiGet<GroupedLibraryPage>(`/api/v1/library/grouped?${params.toString()}`, { signal }),
+    placeholderData: keepPreviousData,
+    enabled,
+    retry: false,
+  });
+}
+
+export interface GroupedSeriesBooksQuery {
+  scope: 'my' | 'global';
+  seriesId: number;
+  search?: string;
+  filter?: string;
+  showHidden?: boolean;
+  enabled?: boolean;
+}
+
+export function useGroupedSeriesBooks(q: GroupedSeriesBooksQuery) {
+  const revision = useLibraryRevision();
+  const me = useMe().data;
+  const {
+    scope, seriesId, search = '', filter = 'all', showHidden = false, enabled = false,
+  } = q;
+  const params = new URLSearchParams({ scope, filter });
+  if (search) params.set('search', search);
+  if (scope === 'my' && showHidden) params.set('show_hidden', '1');
+  return useQuery<GroupedSeriesBooksResponse>({
+    queryKey: [
+      'grouped-series-books', scope, seriesId, search, filter,
+      scope === 'my' && showHidden, me?.id, me?.library_mode, revision,
+    ],
+    queryFn: ({ signal }) => apiGet<GroupedSeriesBooksResponse>(
+      `/api/v1/library/grouped/series/${seriesId}?${params.toString()}`, { signal },
+    ),
+    enabled,
     retry: false,
   });
 }
 
 const LIBRARY_VIEW_QUERIES = new Set([
-  'books', 'adv-search', 'global-library', 'book', 'book-shelves',
-  'shelf', 'shelves', 'magicshelf', 'magicshelves', 'entities',
+  'books', 'adv-search', 'global-library', 'grouped-library', 'grouped-series-books',
+  'book', 'book-shelves', 'shelf', 'shelves', 'magicshelf', 'magicshelves', 'entities',
   'discover-strip', 'account', 'me', 'about', 'tag-tree',
 ]);
 
 export async function refreshLibraryViews(qc: QueryClient): Promise<void> {
   const catalogQuery = (query: { queryKey: readonly unknown[] }) =>
-    query.queryKey[0] === 'books' || query.queryKey[0] === 'adv-search';
+    query.queryKey[0] === 'books'
+    || query.queryKey[0] === 'adv-search'
+    || query.queryKey[0] === 'grouped-library';
   // Cancel before changing revision: an old request must not land beside the
   // new membership. The next catalog render fetches page 1 under its new key.
   await qc.cancelQueries({ predicate: catalogQuery });
@@ -417,6 +491,16 @@ function setGlobalMembership(qc: QueryClient, bookId: number, owned: boolean) {
     ...page,
     items: page.items.map((book) => book.id === bookId ? { ...book, in_my_library: owned } : book),
   } : page);
+  qc.setQueriesData<GroupedLibraryPage>({ queryKey: ['grouped-library'] }, (page) => page ? {
+    ...page,
+    entries: page.entries.map((entry) => entry.kind === 'book' && entry.book.id === bookId
+      ? { ...entry, book: { ...entry.book, in_my_library: owned } }
+      : entry),
+  } : page);
+  qc.setQueriesData<GroupedSeriesBooksResponse>({ queryKey: ['grouped-series-books'] }, (group) => group ? {
+    ...group,
+    items: group.items.map((book) => book.id === bookId ? { ...book, in_my_library: owned } : book),
+  } : group);
 }
 
 function setBookMembership(qc: QueryClient, bookId: number, owned: boolean) {
