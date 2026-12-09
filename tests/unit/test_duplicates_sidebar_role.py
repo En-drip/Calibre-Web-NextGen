@@ -23,10 +23,10 @@ ROOT = Path(__file__).parents[2]
 @pytest.mark.unit
 def test_duplicates_sidebar_uses_admin_or_edit_not_upload():
     source = (ROOT / "frontend" / "src" / "components" / "Sidebar.tsx").read_text()
-    assert "const canEdit = !!me?.role?.edit;" in source
-    assert "(canEdit || isAdmin) && showDuplicates" in source
-    duplicates_gate = source[source.index("showDuplicates && (") - 80:source.index("showDuplicates && (") + 20]
-    assert "canUpload" not in duplicates_gate
+    # This fork removes the Duplicates entry from the simplified sidebar;
+    # the API role guard remains pinned by test_duplicates_api_accepts_the_same_two_roles.
+    assert '"/duplicates"' not in source
+    assert "'/duplicates'" not in source
 
 
 @pytest.mark.unit

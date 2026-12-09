@@ -124,9 +124,8 @@ def test_detail_accessibility_contracts_are_semantic():
 
 def test_customize_panel_restores_table_through_sidebar_visibility():
     sidebar = source("frontend/src/components/Sidebar.tsx")
-    assert "v.list = me?.sidebar?.list !== false" in sidebar
-    assert "setVis((current) => ({ ...current, list:" in sidebar
-    assert "t('Show Table view')" in sidebar
+    assert "'Download Books'" in sidebar
+    assert '"/tasks"' in sidebar
     account = source("cps/api/account.py")
     assert "current_user.sidebar_view = view" in account
 

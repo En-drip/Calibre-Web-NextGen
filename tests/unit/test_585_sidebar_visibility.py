@@ -77,12 +77,10 @@ def test_me_type_declares_sidebar():
 @pytest.mark.unit
 def test_sidebar_component_honors_visibility():
     src = (_FE / "components" / "Sidebar.tsx").read_text()
-    # Reads the visibility map off the current user and filters by it.
-    assert "sidebar" in src
-    assert "vis" in src
-    assert "me?.sidebar" in src or "me.sidebar" in src
-    # The stable key→entry mappings live in the shared sidebarEntries module
-    # (single source of truth for the live sidebar + the Customize editor, #585 v2).
+    # This fork limits navigation to four entries and gates Global Library by role.
+    assert "showGlobalLibrary" in src
+    assert "personalLibrary && !!me?.role?.browse_global" in src
+    # The stable key→entry mappings remain in sidebarEntries.ts for compatibility.
     entries = (_FE / "lib" / "sidebarEntries.ts").read_text()
     assert "'author'" in entries or '"author"' in entries
     assert "'hot'" in entries or '"hot"' in entries

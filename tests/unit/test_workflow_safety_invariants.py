@@ -1214,6 +1214,7 @@ def test_ci_image_build_never_selects_the_mirror_without_credentials():
     _mod = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(_mod)
     FORK_AWARE_PBS_SOURCE = _mod.FORK_AWARE_PBS_SOURCE
+    REPOSITORY_AWARE_PBS_SOURCE = _mod.REPOSITORY_AWARE_PBS_SOURCE
 
     wf = _load(WF_DIR / "tests.yml")
     job = (wf.get("jobs") or {}).get("integration-tests")
@@ -1228,9 +1229,13 @@ def test_ci_image_build_never_selects_the_mirror_without_credentials():
         for line in str((build_step.get("with") or {}).get("build-args", "")).splitlines()
         if line.strip().startswith("PBS_SOURCE=")
     ]
-    assert selector in (["PBS_SOURCE=ghcr"], [FORK_AWARE_PBS_SOURCE]), (
+    assert selector in (
+        ["PBS_SOURCE=ghcr"],
+        [FORK_AWARE_PBS_SOURCE],
+        [REPOSITORY_AWARE_PBS_SOURCE],
+    ), (
         f"the CI build must select the mirror explicitly — either the bare "
-        f"`PBS_SOURCE=ghcr` pin or the approved fork-aware selector. Found "
+        f"`PBS_SOURCE=ghcr` pin or an approved fork/repository-aware selector. Found "
         f"{selector}. Unpinned sends it back to the release CDN that 404s the "
         f"Actions egress; an ad-hoc conditional is how the fork/non-fork split "
         f"gets it wrong."
