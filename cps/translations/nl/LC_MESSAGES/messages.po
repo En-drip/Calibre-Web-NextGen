@@ -20905,6 +20905,26 @@ msgstr "Synchroniseer geselecteerde boekenplanken met Kobo"
 msgid "Show Read/Unread Section"
 msgstr "Toon gelezen/niet gelezen selectie"
 
+#: cps/spa_strings.py
+msgid "Library view"
+msgstr "Bibliotheekweergave"
+
+#: cps/spa_strings.py
+msgid "By series"
+msgstr "Op serie"
+
+#: cps/spa_strings.py
+msgid "Flat list"
+msgstr "Platte lijst"
+
+#: cps/spa_strings.py
+msgid "Download Books"
+msgstr "Boeken downloaden"
+
+#: cps/spa_strings.py
+msgid "Drop books on a shelf"
+msgstr "Sleep boeken naar een boekenplank"
+
 #~ msgid "title"
 #~ msgstr "titel"
 

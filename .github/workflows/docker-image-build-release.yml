@@ -107,12 +107,12 @@ jobs:
           cache-to: type=gha,scope=${{ matrix.arch }},mode=max
           outputs: |
             type=image,name=${{ env.REGISTRY }}/${{ steps.img.outputs.name }},push-by-digest=true,name-canonical=true,push=${{ inputs.dry_run != true }}
-          # Use public upstream release assets; the upstream GHCR mirror is not
-          # accessible to this fork.
+          # The standalone fork uses public upstream release assets. Builds in
+          # the upstream repository keep using its private GHCR mirror.
           build-args: |
             BUILD_DATE=${{ github.event.release.created_at || github.event.repository.updated_at }}
             VERSION=${{ steps.ver.outputs.tag }}
-            PBS_SOURCE=upstream
+            PBS_SOURCE=${{ github.repository != 'new-usemame/Calibre-Web-NextGen' && 'upstream' || github.event.pull_request.head.repo.fork == true && 'upstream' || 'ghcr' }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}

@@ -49,7 +49,7 @@ WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 
 PRIVATE_MIRROR = "ghcr.io/new-usemame/pbs-cache"
 
-# The one approved deviation from a bare `PBS_SOURCE=ghcr`, pinned byte-for-byte
+# The approved deviations from a bare `PBS_SOURCE=ghcr`, pinned byte-for-byte
 # so a *different* conditional cannot slip in unreviewed (#1263).
 #
 # A fork PR's `GITHUB_TOKEN` is read-only and scoped to the fork, and `packages:
@@ -64,6 +64,16 @@ PRIVATE_MIRROR = "ghcr.io/new-usemame/pbs-cache"
 # have `fork == false`.
 FORK_AWARE_PBS_SOURCE = (
     "PBS_SOURCE=${{ github.event.pull_request.head.repo.fork == true "
+    "&& 'upstream' || 'ghcr' }}"
+)
+
+# The standalone fork also uses the public upstream assets for its own pushes,
+# releases, and manual builds. A PR into upstream still gets that fallback when
+# its head belongs to a fork; only builds in the upstream repository itself use
+# the private mirror by default.
+REPOSITORY_AWARE_PBS_SOURCE = (
+    "PBS_SOURCE=${{ github.repository != 'new-usemame/Calibre-Web-NextGen' "
+    "&& 'upstream' || github.event.pull_request.head.repo.fork == true "
     "&& 'upstream' || 'ghcr' }}"
 )
 
@@ -515,8 +525,8 @@ def test_every_ci_image_build_selects_a_pbs_source_explicitly() -> None:
     Asserted per discovered build step, so a newly added build job (or one that
     a hand-maintained allowlist would miss) cannot quietly ship unpinned.
 
-    Only two values are allowed: the bare `ghcr` pin, or the fork-aware selector
-    pinned above. Anything else — including a differently-worded conditional —
+    Only the literal `ghcr` pin and the two exact fork-aware selectors are
+    allowed. Anything else — including a differently-worded conditional —
     fails here and has to be reviewed rather than absorbed.
     """
     steps = _image_build_steps()
@@ -530,7 +540,11 @@ def test_every_ci_image_build_selects_a_pbs_source_explicitly() -> None:
                 f"{workflow}:{job}: expected exactly one PBS_SOURCE= line, "
                 f"found {len(selectors)}"
             )
-        elif selectors[0] not in ("PBS_SOURCE=ghcr", FORK_AWARE_PBS_SOURCE):
+        elif selectors[0] not in (
+            "PBS_SOURCE=ghcr",
+            FORK_AWARE_PBS_SOURCE,
+            REPOSITORY_AWARE_PBS_SOURCE,
+        ):
             offenders.append(f"{workflow}:{job}: {selectors[0]!r}")
 
     assert not offenders, (
@@ -579,7 +593,10 @@ def test_pull_request_image_builds_do_not_hand_forks_the_private_mirror(
             )
             continue
         selectors = _pbs_source_selector(step)
-        if selectors == [FORK_AWARE_PBS_SOURCE]:
+        if selectors in (
+            [FORK_AWARE_PBS_SOURCE],
+            [REPOSITORY_AWARE_PBS_SOURCE],
+        ):
             continue
         if selectors != ["PBS_SOURCE=ghcr"]:
             offenders.append(f"{workflow}:{job}: unapproved selector {selectors}")
@@ -614,25 +631,54 @@ def test_dev_image_workflow_trigger_set_is_security_pinned() -> None:
     )
 
 
-def test_non_pull_request_image_builds_keep_the_bare_mirror_pin() -> None:
-    """Builds that never see a fork must stay on the literal `ghcr` pin.
+def test_non_pull_request_image_builds_keep_the_source_repo_mirror() -> None:
+    """Non-PR builds in upstream must stay on the literal `ghcr` pin.
 
-    The fork-aware selector is a concession to a credential boundary that only
-    exists on `pull_request`. Spreading it to the dev/release builds would let
-    a published image quietly come from the flaky CDN if the expression ever
-    evaluated wrong.
+    The repo-aware selector keeps the upstream repository on its private mirror
+    while this standalone fork uses public assets. A fork PR into upstream uses
+    the separate fork-aware selector.
     """
     offenders = [
         f"{workflow}:{job}: {selectors}"
         for workflow, job, step in _image_build_steps()
         if not (PR_REACHABLE_TRIGGERS & _workflow_triggers(workflow))
         for selectors in [_pbs_source_selector(step)]
-        if selectors != ["PBS_SOURCE=ghcr"]
+        if selectors not in (
+            ["PBS_SOURCE=ghcr"],
+            [REPOSITORY_AWARE_PBS_SOURCE],
+        )
     ]
     assert not offenders, (
-        f"These builds never run on a fork PR and must pin PBS_SOURCE=ghcr "
-        f"literally: {offenders}."
+        f"These builds never run on a fork PR and must use the literal mirror "
+        f"pin or the repository-aware selector: {offenders}."
     )
+
+
+@pytest.mark.parametrize(
+    ("repository", "is_fork_pr", "expected"),
+    [
+        ("new-usemame/Calibre-Web-NextGen", False, "ghcr"),
+        ("new-usemame/Calibre-Web-NextGen", True, "upstream"),
+        ("En-drip/Calibre-Web-NextGen", False, "upstream"),
+        ("En-drip/Calibre-Web-NextGen", True, "upstream"),
+    ],
+)
+def test_repository_aware_selector_uses_public_assets_for_forks(
+    repository: str, is_fork_pr: bool, expected: str,
+) -> None:
+    expression = (
+        REPOSITORY_AWARE_PBS_SOURCE
+        .removeprefix("PBS_SOURCE=${{")
+        .removesuffix("}}")
+        .replace("github.repository", repr(repository))
+        .replace(
+            "github.event.pull_request.head.repo.fork == true",
+            repr(is_fork_pr),
+        )
+        .replace("&&", " and ")
+        .replace("||", " or ")
+    )
+    assert eval(expression, {"__builtins__": {}}) == expected
 
 
 def test_build_args_carry_no_comment_lines() -> None:
@@ -701,7 +747,10 @@ def test_builds_selecting_the_mirror_authenticate_to_ghcr(
 
     offenders: list[str] = []
     for workflow, job, build in _image_build_steps():
-        if is_fork and _pbs_source_selector(build) == [FORK_AWARE_PBS_SOURCE]:
+        if is_fork and _pbs_source_selector(build) in (
+            [FORK_AWARE_PBS_SOURCE],
+            [REPOSITORY_AWARE_PBS_SOURCE],
+        ):
             continue  # This context selects upstream and needs no GHCR login.
         data = yaml.safe_load((WORKFLOWS / workflow).read_text()) or {}
         steps = ((data.get("jobs") or {}).get(job) or {}).get("steps") or []
