@@ -9,17 +9,17 @@ import { BookCard } from '../components/BookCard';
 import { BookCover } from '../components/BookCover';
 import { BookListExport } from '../components/BookListExport';
 import { LibraryGroupingToggle } from '../components/LibraryGroupingToggle';
-import { SeriesGroupedBooks } from '../components/SeriesGroupedBooks';
+import { SeriesGroupedBooks, ServerSeriesGroupedBooks } from '../components/SeriesGroupedBooks';
 import { BulkBar } from '../components/BulkBar';
 import { Spinner, SpinnerCentered } from '../components/Spinner';
 import { EmptyState } from '../components/EmptyState';
 import { DiscoverSource } from '../components/DiscoverSource';
 import { DiscoverSection } from '../components/DiscoverSection';
 import { VirtualizedGridRows } from '../components/VirtualizedGridRows';
-import { useUpdateCatalogCustomFields, useDiscoverSource, useBooks, useAdvancedSearch, useEntityList, ENTITY_PLURAL, useMe, useRenameTag, useDeleteTag, tagConflictOf, useMyLibraryRemovalImpact, useRemoveFromMyLibrary } from '../lib/queries';
+import { useUpdateCatalogCustomFields, useDiscoverSource, useBooks, useGroupedLibrary, useAdvancedSearch, useEntityList, ENTITY_PLURAL, useMe, useRenameTag, useDeleteTag, tagConflictOf, useMyLibraryRemovalImpact, useRemoveFromMyLibrary } from '../lib/queries';
 import type { TagConflict } from '../lib/queries';
 import type { EntityKind, ReadFilter, DiscoveryView } from '../lib/queries';
-import { apiPost, apiGet, ApiError, type Book, type AdvancedSearchParams } from '../lib/api';
+import { apiPost, apiGet, ApiError, type Book, type AdvancedSearchParams, type GroupedLibraryEntry } from '../lib/api';
 import { formatAuthors } from '../lib/authors';
 import { saveCatalog, loadCatalog, useCatalogCoverSnapshot } from '../lib/scrollCache';
 import { useLibraryRevision } from '../lib/libraryRevision';
@@ -151,6 +151,25 @@ function dedupAppend(prev: Book[], next: Book[]): Book[] {
   });
   const seen = new Set(prev.map((b) => b.id));
   const fresh = next.filter((b) => !seen.has(b.id));
+  if (!fresh.length && !changed) return prev;
+  return [...merged, ...fresh];
+}
+
+function groupedEntryKey(entry: GroupedLibraryEntry): string {
+  return entry.kind === 'series' ? `series:${entry.series_id}` : `book:${entry.book.id}`;
+}
+
+function dedupAppendGrouped(prev: GroupedLibraryEntry[], next: GroupedLibraryEntry[]): GroupedLibraryEntry[] {
+  if (!next.length) return prev;
+  const byKey = new Map(next.map((entry) => [groupedEntryKey(entry), entry]));
+  let changed = false;
+  const merged = prev.map((entry) => {
+    const upd = byKey.get(groupedEntryKey(entry));
+    if (upd && upd !== entry) { changed = true; return upd; }
+    return entry;
+  });
+  const seen = new Set(prev.map(groupedEntryKey));
+  const fresh = next.filter((entry) => !seen.has(groupedEntryKey(entry)));
   if (!fresh.length && !changed) return prev;
   return [...merged, ...fresh];
 }
@@ -291,6 +310,8 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
 
   const [page, setPage] = useState(() => snap?.page ?? 1);
   const [allBooks, setAllBooks] = useState<Book[]>(() => snap?.books ?? []);
+  const [groupedEntries, setGroupedEntries] = useState<GroupedLibraryEntry[]>([]);
+  const groupedAccKeyRef = useRef('');
   const [coverResetRevision, setCoverResetRevision] = useState(0);
   const coverSnapshot = useCatalogCoverSnapshot(restoreKey);
   const previousCoverSnapshot = useRef(coverSnapshot);
@@ -688,7 +709,7 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
   // saving a different one) changes which books belong here, so the accumulator
   // must reset rather than append the new set onto the old (#928).
   const resetKey = [search, sort, readFilter, entityKind ?? '', entityId ?? '', view ?? '', encodeURIComponent(tagPath ?? ''), perPage, showHidden,
-    filterActive ? JSON.stringify(defaultFilter) : '', libraryScope, discoverIdentity].join('|');
+    filterActive ? JSON.stringify(defaultFilter) : '', libraryScope, discoverIdentity, isMyLibrary && groupBySeries && !selecting && !filterActive ? 'grouped' : 'flat'].join('|');
   const [pagingKey, setPagingKey] = useState(resetKey);
 
   useLayoutEffect(() => {
@@ -783,9 +804,10 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
   // back on, which is why it belongs here too.
   const usesGrid = !(isSeries && seriesPresentation === 'list' && !selecting);
   const isGroupedLibrary = isMyLibrary && groupBySeries && !selecting;
+  const useServerGrouped = isGroupedLibrary && !filterActive;
   const gridReady = gridMeasured || !usesGrid;
 
-  // Both hooks are always called (hook order is fixed); exactly one is enabled.
+  // All hooks are always called (hook order is fixed); exactly one is enabled.
   const booksQuery = useBooks({
     page: requestPage,
     perPage,
@@ -797,7 +819,17 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
     tagPath,
     view,
     showHidden: !hideLibraryControls && showHidden,
-    enabled: !filterActive && gridReady,
+    enabled: !filterActive && !useServerGrouped && gridReady,
+  });
+  const groupedQuery = useGroupedLibrary({
+    scope: 'my',
+    page: requestPage,
+    perPage,
+    search,
+    sort,
+    filter: readFilter,
+    showHidden: !hideLibraryControls && showHidden,
+    enabled: useServerGrouped && gridReady,
   });
   // The read/unread control is an explicit user action, so it overrides the
   // read_status baked into the saved filter; sort is the library's own.
@@ -807,8 +839,13 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
   const advQuery = useAdvancedSearch(advParams, requestPage, perPage);
   const { data, dataUpdatedAt, isLoading, isFetching, isPlaceholderData, error } =
     filterActive ? advQuery : booksQuery;
+  const activeData = useServerGrouped ? groupedQuery.data : data;
+  const activeIsLoading = useServerGrouped ? groupedQuery.isLoading : isLoading;
+  const activeIsFetching = useServerGrouped ? groupedQuery.isFetching : isFetching;
+  const activeIsPlaceholderData = useServerGrouped ? groupedQuery.isPlaceholderData : isPlaceholderData;
+  const activeError = useServerGrouped ? groupedQuery.error : error;
   const customSortOptions = view === 'hot' || view === 'discover'
-    ? [] : (data?.custom_sort_options ?? []);
+    ? [] : (activeData?.custom_sort_options ?? []);
   const onReadList = readFilter === 'read';
   const activeSortOptions = [...(onReadList ? readListSortOptions(sortOptions) : sortOptions), ...customSortOptions];
   // "Date read" exists only on the Read list; leaving it must not strand the menu
@@ -816,7 +853,7 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
   useEffect(() => {
     if (!onReadList && READ_DATE_SORT_VALUES.includes(sort)) setSort(defaultSort);
   }, [onReadList, sort, defaultSort]);
-  const customColumnDefinitions = (data?.custom_column_definitions ?? []).map((column) => ({
+  const customColumnDefinitions = (activeData?.custom_column_definitions ?? []).map((column) => ({
     ...column,
     name: customFieldLabels[String(column.id)]?.trim() || column.name,
   }));
@@ -825,7 +862,7 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
     : customColumnDefinitions.filter((column) => visibleCustomColumnIds.includes(column.id));
   const saveCustomFields = (ids: number[], labels = customFieldLabels) => {
     if (me && !me.role?.anonymous) updateCatalogCustomFields.mutate(
-      { ...customFieldsForSave(data?.custom_column_definitions ?? [], ids, labels), expected_user_id: me.id, known_custom_column_ids: (data?.custom_column_definitions ?? []).map((column) => column.id) }, { onError: () => announce(t('Could not save.'), { assertive: true }) });
+      { ...customFieldsForSave(activeData?.custom_column_definitions ?? [], ids, labels), expected_user_id: me.id, known_custom_column_ids: (activeData?.custom_column_definitions ?? []).map((column) => column.id) }, { onError: () => announce(t('Could not save.'), { assertive: true }) });
   };
   const toggleCustomColumn = (id: number) => {
     const selected = new Set(visibleCustomColumnIds ?? customColumnDefinitions.map((column) => column.id));
@@ -853,9 +890,9 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
   // A saved custom sort can be removed by an administrator. Trust the server's
   // effective value so the controlled select never retains an absent option.
   useEffect(() => {
-    if (!data || isPlaceholderData || data.sort_persistable === false || !data.sort || data.sort === sort) return;
-    setSort(data.sort);
-  }, [data, isPlaceholderData, sort]);
+    if (!activeData || activeIsPlaceholderData || activeData.sort_persistable === false || !activeData.sort || activeData.sort === sort) return;
+    setSort(activeData.sort);
+  }, [activeData, activeIsPlaceholderData, sort]);
 
   // Accumulate pages; replace the accumulator whenever the filter set changes.
   // Skip placeholder data: on a filter change react-query briefly returns the
@@ -863,7 +900,7 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
   // would mark the key seen and push the real filtered data onto the append
   // path, leaving stale cards behind a corrected count.
   useEffect(() => {
-    if (!data || isPlaceholderData) return;
+    if (useServerGrouped || !data || isPlaceholderData) return;
     if (resetKey !== accKeyRef.current) {
       setAllBooks(data.items);
       accKeyRef.current = resetKey;
@@ -873,9 +910,19 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
   // A successful idempotent bulk action can refetch byte-identical data.
   // React Query keeps that object identity, but the cleared accumulator still
   // needs to consume the newly confirmed result.
-  }, [data, dataUpdatedAt, isPlaceholderData, resetKey, coverResetRevision]);
+  }, [useServerGrouped, data, dataUpdatedAt, isPlaceholderData, resetKey, coverResetRevision]);
 
-  const total = data?.total ?? 0;
+  useEffect(() => {
+    if (!useServerGrouped || !groupedQuery.data || groupedQuery.isPlaceholderData) return;
+    if (resetKey !== groupedAccKeyRef.current) {
+      setGroupedEntries(groupedQuery.data.entries);
+      groupedAccKeyRef.current = resetKey;
+    } else {
+      setGroupedEntries((prev) => dedupAppendGrouped(prev, groupedQuery.data!.entries));
+    }
+  }, [useServerGrouped, groupedQuery.data, groupedQuery.dataUpdatedAt, groupedQuery.isPlaceholderData, resetKey, coverResetRevision]);
+
+  const total = useServerGrouped ? (groupedQuery.data?.total_books ?? 0) : (data?.total ?? 0);
 
   useLayoutEffect(() => {
     selectAllRequest.current += 1;
@@ -929,22 +976,25 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
       if (requestId === selectAllRequest.current) setSelectAllBusy(false);
     }
   };
-  const hasMore = allBooks.length < total;
+  const hasMore = useServerGrouped
+    ? groupedEntries.length < (groupedQuery.data?.total ?? 0)
+    : allBooks.length < total;
+  const hasItems = useServerGrouped ? groupedEntries.length > 0 : allBooks.length > 0;
   // A disabled query is not "loading" as far as react-query is concerned, so the
   // pre-measurement render has to be treated as first load explicitly. Without
   // this it falls through to the empty state and flashes "No books here" before
   // the first request is even made.
-  const isFirstLoad = (isLoading || !gridReady) && allBooks.length === 0;
+  const isFirstLoad = (activeIsLoading || !gridReady) && !hasItems;
 
   // The observer is a convenience, not the only way to reach another page:
   // this same guarded action also backs the keyboard/AT-visible Load more button.
   const loadMore = useCallback(() => {
-    if (hasMore && !isFetching) setPage((p) => p + 1);
-  }, [hasMore, isFetching]);
+    if (hasMore && !activeIsFetching) setPage((p) => p + 1);
+  }, [hasMore, activeIsFetching]);
 
   const sentinelRef = useIntersectionObserver({
     onIntersect: loadMore,
-    enabled: hasMore && !isFetching,
+    enabled: hasMore && !activeIsFetching,
   });
 
   const heading = tagPath !== undefined ? tagPath : isView
@@ -1054,6 +1104,7 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
         removeFromLibrary.mutate(book.id, {
           onSuccess: () => {
             setAllBooks((current) => current.filter((item) => item.id !== book.id));
+            setGroupedEntries((current) => current.filter((entry) => entry.kind !== 'book' || entry.book.id !== book.id));
             announce(t('Removed from your library'));
           },
           onError: () => announce(t('Could not remove the book. Please try again.'), { assertive: true }),
@@ -1064,7 +1115,7 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
   };
 
   const showExport = view !== 'discover' && view !== 'hot';
-  const bookListExport = <BookListExport onPendingChange={hideLibraryControls ? undefined : setExportPending} disabled={isLoading || isPlaceholderData || !!error} source={filterActive
+  const bookListExport = <BookListExport onPendingChange={hideLibraryControls ? undefined : setExportPending} disabled={activeIsLoading || activeIsPlaceholderData || !!activeError} source={filterActive
           ? { source: 'advanced', params: { ...advParams } }
           : { source: 'catalog', params: {
               sort,
@@ -1508,7 +1559,18 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
               <SpinnerCentered size={36} />
             </div>
           )}
-          {usesGrid && !isFirstLoad && !error && allBooks.length > 0 && (isGroupedLibrary ? (
+          {usesGrid && !isFirstLoad && !activeError && hasItems && (useServerGrouped ? (
+            <ServerSeriesGroupedBooks
+              entries={groupedEntries}
+              scope="my"
+              search={search}
+              filter={readFilter}
+              showHidden={!hideLibraryControls && showHidden}
+              groupClassName={styles.seriesGroup}
+              groupBooksClassName={styles.seriesGroupBooks}
+              renderBook={renderCatalogBook}
+            />
+          ) : isGroupedLibrary ? (
             <SeriesGroupedBooks
               books={allBooks}
               groupClassName={styles.seriesGroup}
@@ -1531,9 +1593,9 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
         </div>
       )}
 
-      {!isFirstLoad && (error ? (
-        <EmptyState message={error instanceof Error ? error.message : t('Failed to load books.')} />
-      ) : allBooks.length === 0 && !isFetching ? (
+      {!isFirstLoad && (activeError ? (
+        <EmptyState message={activeError instanceof Error ? activeError.message : t('Failed to load books.')} />
+      ) : !hasItems && !activeIsFetching ? (
         <>{personalLibrary && isPlainLibrary && !search && !filterActive && readFilter === 'all' ? (
           <EmptyState title={t('Your library is empty')}
             message={me?.role?.browse_global
@@ -1580,17 +1642,17 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
             </ul>
       ) : null)}
 
-      {!isFirstLoad && !error && allBooks.length > 0 && hasMore && (
+      {!isFirstLoad && !activeError && hasItems && hasMore && (
             <div ref={sentinelRef} className={styles.loadMore}>
               <button
                 type="button"
                 className={styles.loadMoreButton}
                 onClick={loadMore}
-                disabled={isFetching}
+                disabled={activeIsFetching}
               >
                 {t('Load more')}
               </button>
-              {isFetching && (
+              {activeIsFetching && (
                 <span className={styles.loadMoreStatus} role="status">
                   <Spinner size={16} />
                   {t('Loading…')}

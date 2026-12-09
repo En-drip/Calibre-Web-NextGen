@@ -331,6 +331,8 @@ def health():
 def _private_book_projections(response):
     if request.endpoint in {'api_v1.list_books', 'api_v1.book_detail',
                             'api_v1.list_global_library', 'api_v1.advanced_search',
+                            'api_v1.list_grouped_library',
+                            'api_v1.list_grouped_series_books',
                             'api_v1.shelf_detail', 'api_v1.magic_shelf_books'}:
         response.headers['Cache-Control'] = 'private, no-store'
         response.vary.add('Cookie')
@@ -341,6 +343,7 @@ def _private_book_projections(response):
 from . import auth     # noqa: E402,F401
 from . import i18n     # noqa: E402,F401
 from . import books    # noqa: E402,F401
+from . import series_groups  # noqa: E402,F401
 from . import actions  # noqa: E402,F401
 from . import browse   # noqa: E402,F401
 from . import shelves  # noqa: E402,F401
