@@ -1,11 +1,11 @@
 import { test, expect } from '@playwright/test';
 
 /*
- * Touch drawer — the #576 surface (transparent drawer + scroll-through +
- * lower nav items unreachable). Runs under both off-canvas drawer projects.
+ * Touch drawer — the #576 surface (transparent drawer + scroll-through).
+ * Runs under both off-canvas drawer projects.
  */
 test.describe('mobile drawer', () => {
-  test('drawer opens, lower nav items are reachable, page is scroll-locked behind it', async ({ page }) => {
+  test('drawer opens, compact destinations are reachable, page is scroll-locked behind it', async ({ page }) => {
     await page.goto('/app');
     await expect(page.locator('a[href*="/book/"]').first()).toBeVisible();
 
@@ -14,9 +14,7 @@ test.describe('mobile drawer', () => {
     await expect(menu).toBeVisible();
     await menu.click();
 
-    // Drawer nav links render and the LAST one is *reachable* — the #576 bug was
-    // that lower items couldn't be scrolled to inside the drawer. Reachable means
-    // scrolling within the drawer brings it into view and it stays clickable.
+    // The final destination remains reachable inside the drawer.
     const navLinks = page.getByRole('navigation').getByRole('link');
     await expect(navLinks.first()).toBeVisible();
     const last = navLinks.last();

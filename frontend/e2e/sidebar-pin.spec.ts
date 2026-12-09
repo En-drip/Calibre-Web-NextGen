@@ -106,23 +106,11 @@ test.describe('#1839 desktop sidebar pin', () => {
       .toBe('220px');
   });
 
-  test('a pinned short rail stays at the top and scrolls to its final item', async ({ page }, testInfo) => {
+  test('a pinned compact rail keeps every destination visible in a short viewport', async ({ page }, testInfo) => {
     test.skip(testInfo.project.name !== 'desktop', 'desktop fine-pointer rail only');
 
     await page.setViewportSize({ width: 1280, height: 360 });
     await page.addInitScript((key) => localStorage.setItem(key, '0'), PIN_STORAGE_KEY);
-    await page.route('**/api/v1/shelves', (route) => route.fulfill({
-      json: {
-        items: Array.from({ length: 30 }, (_, index) => ({
-          id: 18_390 + index,
-          name: `Issue 1839 shelf ${index + 1}`,
-          count: index,
-          is_public: false,
-          is_owner: true,
-        })),
-      },
-    }));
-
     await page.goto('/app/');
     const nav = page.getByRole('navigation', { name: 'Browse' });
     await nav.hover({ position: { x: 32, y: 80 } });
@@ -139,7 +127,7 @@ test.describe('#1839 desktop sidebar pin', () => {
       scrollHeight: element.scrollHeight,
       scrollTop: element.scrollTop,
     }));
-    expect(metricsBefore.scrollHeight).toBeGreaterThan(metricsBefore.clientHeight);
+    expect(metricsBefore.scrollHeight).toBeLessThanOrEqual(metricsBefore.clientHeight);
     expect(metricsBefore.scrollTop).toBe(0);
 
     await pin.evaluate((element) => {
@@ -154,10 +142,13 @@ test.describe('#1839 desktop sidebar pin', () => {
       'pinning must not auto-scroll the rail',
     ).toBe(0);
 
-    const finalItem = nav.getByRole('link', { name: 'About', exact: true });
-    await finalItem.scrollIntoViewIfNeeded();
-    await expect(finalItem).toBeInViewport();
-    expect(await nav.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+    const links = nav.getByRole('link');
+    const me = await page.request.get('/api/v1/auth/me').then((response) => response.json());
+    await expect(links).toHaveCount(
+      me.library_mode === 'personal_library' && me.role?.browse_global ? 4 : 3,
+    );
+    for (const link of await links.all()) await expect(link).toBeInViewport();
+    expect(await nav.evaluate((element) => element.scrollTop)).toBe(0);
   });
 
   test('stored pin state is disarmed outside the desktop fine-pointer query', async ({ page }, testInfo) => {

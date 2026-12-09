@@ -26,17 +26,11 @@ test('Library navigation hierarchy and search are coherent (#664, #714, #722, #7
   const nav = page.getByRole('navigation', { name: 'Browse' });
   await expect(nav.getByRole('link', { name: 'Upload' })).toHaveCount(0);
   await expect(nav.getByRole('link', { name: 'Admin' })).toHaveCount(0);
-
-  const customize = nav.getByRole('button', { name: 'Customize navigation' });
-  await expect(customize).toBeVisible();
-  const about = nav.getByRole('link', { name: 'About' });
-  const customizeBox = await customize.boundingBox();
-  const aboutBox = await about.boundingBox();
-  expect(customizeBox && aboutBox && customizeBox.y > aboutBox.y).toBeTruthy();
-  await customize.click();
-  await expect(nav.getByRole('button', { name: 'Done' })).toBeFocused();
-  await nav.getByRole('button', { name: 'Cancel' }).click();
-  await expect(customize).toBeFocused();
+  const me = await page.request.get('/api/v1/auth/me').then((response) => response.json());
+  const destinations = [me.library_mode === 'personal_library' ? 'My Library' : 'Library'];
+  if (me.library_mode === 'personal_library' && me.role?.browse_global) destinations.push('Global Library');
+  destinations.push('Download Books', 'Tasks');
+  await expect(nav.getByRole('link')).toHaveText(destinations);
 
   if (testInfo.project.name === 'mobile') await page.keyboard.press('Escape');
   await page.getByRole('button', { name: /^Account:/ }).click();

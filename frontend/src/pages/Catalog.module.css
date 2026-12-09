@@ -124,6 +124,36 @@
 .grid.density_comfortable { --catalog-grid-min: 180px; }
 .grid.density_compact { --catalog-grid-gap: var(--sp-4); --catalog-grid-min: 140px; }
 .grid.density_dense { --catalog-grid-gap: var(--sp-3); --catalog-grid-min: 110px; }
+.seriesGroup {
+  grid-column: 1 / -1;
+  min-width: 0;
+  margin-bottom: var(--sp-3);
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-1);
+}
+.seriesGroup > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  min-height: 48px;
+  padding: var(--sp-2) var(--sp-4);
+  color: var(--text);
+  font-weight: var(--fw-medium);
+  cursor: pointer;
+}
+.seriesGroup > summary:focus-visible { outline: 2px solid var(--accent-ring); outline-offset: -2px; }
+.seriesGroup > summary span:last-child { color: var(--text-muted); font-size: var(--fs-sm); font-weight: var(--fw-normal); }
+.seriesGroup[open] > summary { border-bottom: 1px solid var(--border); }
+.seriesGroupBooks {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(var(--catalog-grid-min), 1fr));
+  column-gap: var(--catalog-grid-gap);
+  row-gap: 0;
+  padding: var(--sp-3);
+}
 .virtualRow {
   display: grid;
   grid-column: 1 / -1;

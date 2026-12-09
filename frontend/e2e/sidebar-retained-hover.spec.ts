@@ -18,11 +18,11 @@ test('desktop sidebar releases hover retained across navigation', async ({ page 
   // Enter the expandable rail as a user does, then leave the pointer parked on
   // the clicked item while navigation changes the page beneath it.
   const nav = page.getByRole('navigation', { name: 'Browse' });
-  const tagsLink = nav.getByRole('link', { name: 'Tags', exact: true });
+  const tasksLink = nav.getByRole('link', { name: 'Tasks', exact: true });
   const main = page.locator('main#main');
   const mainBeforeHover = await main.boundingBox();
   expect(mainBeforeHover).not.toBeNull();
-  await tagsLink.hover();
+  await tasksLink.hover();
   // The panel is out of flow: its width animates 64px -> 220px, but that layout
   // is contained to the panel's own subtree. Sample the flex sibling throughout
   // the transition — <main> moving or resizing here is the #1813 regression.
@@ -45,14 +45,14 @@ test('desktop sidebar releases hover retained across navigation', async ({ page 
     outOfFlow: getComputedStyle(element).position === 'absolute',
   }))).toEqual({ margin: false, outOfFlow: true });
   const navBox = await nav.boundingBox();
-  const tagsBox = await tagsLink.boundingBox();
+  const tasksBox = await tasksLink.boundingBox();
   expect(navBox).not.toBeNull();
-  expect(tagsBox).not.toBeNull();
+  expect(tasksBox).not.toBeNull();
   const parkedX = navBox!.x + 48;
-  await tagsLink.click({
-    position: { x: parkedX - tagsBox!.x, y: tagsBox!.height / 2 },
+  await tasksLink.click({
+    position: { x: parkedX - tasksBox!.x, y: tasksBox!.height / 2 },
   });
-  await expect(page).toHaveURL(/\/tags\/?(?:\?.*)?$/);
+  await expect(page).toHaveURL(/\/tasks\/?(?:\?.*)?$/);
   await expect.poll(() => nav.evaluate((element) =>
     element.getAnimations().filter((animation) => animation.playState === 'running').length,
   )).toBe(0);
@@ -95,7 +95,7 @@ test('desktop sidebar releases hover retained across navigation', async ({ page 
   // Follow a human mouse path from the icon-side click point to the page
   // control. Every intermediate move must keep stale hover suppressed; if the
   // rail expands under the travelling pointer, it captures the destination.
-  const parkedY = tagsBox!.y + tagsBox!.height / 2;
+  const parkedY = tasksBox!.y + tasksBox!.height / 2;
   for (let step = 1; step <= 12; step += 1) {
     const point = {
       x: parkedX + ((centre.x - parkedX) * step) / 12,

@@ -15,15 +15,7 @@ test('Statistics and tag browsing use the same Calibre field name', async ({ pag
   expect(audit.violations.filter((v) => ['critical', 'serious'].includes(v.impact ?? ''))
     .map((v) => v.id)).toEqual([]);
 
-  const drawer = page.getByRole('button', { name: /open navigation/i });
-  if (await drawer.isVisible()) {
-    await drawer.focus();
-    await page.keyboard.press('Enter');
-  }
-  const tags = page.getByRole('navigation').getByRole('link', { name: 'Tags', exact: true });
-  await expect(tags).toBeVisible();
-  await tags.focus();
-  await page.keyboard.press('Enter');
+  await page.goto('/app/tags');
   await expect(page).toHaveURL(/\/app\/tags(?:\?|$)/);
   await expect(page.getByRole('main').getByRole('heading', { name: 'Tags', exact: true })).toBeVisible();
   await assertNoHorizontalOverflow(page);

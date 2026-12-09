@@ -115,19 +115,17 @@ async function assertProbeMatchesApi(
       duplicatesApi.status(),
       `${probe.label}: Duplicates API authorization changed unexpectedly`,
     ).toBe(probe.expectedApiStatus);
-    const apiAllowsDuplicates = duplicatesApi.ok();
 
     // Reload after the out-of-band account mutation so React Query reads the
-    // persisted sidebar bit.  The rendered link count must then be exactly the
-    // API's authorization answer for this real user session.
+    // updated identity. The compact navigation intentionally omits feature
+    // shortcuts regardless of their API permissions.
     await page.reload();
     await expect(page.getByRole('navigation', { name: 'Browse' })).toBeVisible();
     const duplicatesLink = page.getByRole('link', { name: 'Duplicates', exact: true });
     await expect(
       duplicatesLink,
-      `${probe.label}: GET /api/v1/duplicates returned ${duplicatesApi.status()}, so the sidebar link count must be ${apiAllowsDuplicates ? 1 : 0}`,
-    ).toHaveCount(apiAllowsDuplicates ? 1 : 0);
-    if (apiAllowsDuplicates) await expect(duplicatesLink).toBeVisible();
+      `${probe.label}: feature links are not part of compact Browse navigation`,
+    ).toHaveCount(0);
   } finally {
     await context.close();
   }
@@ -148,7 +146,7 @@ test.afterAll(async ({ request }) => {
   }
 });
 
-test('Duplicates sidebar authorization matches its API for edit-only and upload-only users', async ({
+test('Duplicates API authorization remains intact while the compact nav omits feature links', async ({
   page,
   browser,
   baseURL,

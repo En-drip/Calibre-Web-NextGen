@@ -201,9 +201,10 @@ test('shelf: bulk read, reorder, route reuse and reversible per-card removal coe
     await page.getByRole('button', { name: 'Select', exact: true }).click();
     await page.getByRole('button', { name: `Select ${books[0].title}`, exact: true }).click();
 
-    const openNavigation = page.getByRole('button', { name: 'Open navigation', exact: true });
-    if (await openNavigation.isVisible()) await openNavigation.click();
-    await page.getByRole('navigation').locator(`a[href="/app/shelf/${shelves[1].id}"]`).click();
+    await page.evaluate((path) => {
+      history.pushState(null, '', path);
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    }, `/app/shelf/${shelves[1].id}`);
     await expect(page.getByRole('heading', { name: shelves[1].name, exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Select', exact: true })).toHaveAttribute('aria-pressed', 'false');
     await expect(page.getByRole('region', { name: '1 selected', exact: true })).toHaveCount(0);

@@ -696,6 +696,12 @@ _("Clear your saved reading position for \"{title}\" in the web reader, on your 
 _("Reading position cleared.")
 _("Could not clear the reading position.")
 
+# Series grouping controls in My Library and Global Library.
+_("Library view")
+_("By series")
+_("Flat list")
+_("Download Books")
+_("Drop books on a shelf")
 
 # ==== BEGIN AUTOGEN (scripts/extract_spa_strings.py --write) ====
 # Auto-anchored SPA-only msgids — every t('literal') and static label
