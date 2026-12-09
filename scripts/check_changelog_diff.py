@@ -41,10 +41,10 @@ NON_SHIPPING_PATH_PREFIXES = (
 )
 NON_SHIPPING_PATHS = frozenset(
     {
-        # CI image-verdict plumbing controls when an existing commit image is
-        # built, aliased, or tested; none of these files enter the image or the
-        # application. Changes confined to this harness are operational fixes,
-        # not user-facing release-note events.
+        # Image workflows control when runtime images are built, published, or
+        # tested; these files do not enter the image or the application.
+        # Changes confined to this harness are operational, not user-facing.
+        ".github/workflows/docker-image-build-release.yml",
         ".github/workflows/docker-image-build-dev.yml",
         ".github/workflows/tests.yml",
         # The upstream-comparison ledger records changes that have ALREADY
