@@ -24,22 +24,38 @@ slice_grouped_entries = _MOD.slice_grouped_entries
 @pytest.mark.unit
 def test_groups_books_across_full_result_set_and_preserves_order():
     rows = [
-        (10, 1, "Dune"),
-        (11, None, None),
-        (12, 2, "Foundation"),
-        (13, 1, "Dune"),
-        (14, None, ""),
-        (15, 1, "Dune"),
-        (16, 2, "Foundation"),
+        (10, 1, "Dune", 3.0),
+        (11, None, None, None),
+        (12, 2, "Foundation", 2.0),
+        (13, 1, "Dune", 1.0),
+        (14, None, "", None),
+        (15, 1, "Dune", 2.0),
+        (16, 2, "Foundation", 1.0),
     ]
     entries, total_books = build_grouped_entries(rows)
 
     assert total_books == 7
     assert entries == [
-        {"kind": "series", "series_id": 1, "name": "Dune", "book_count": 3},
+        {"kind": "series", "series_id": 1, "name": "Dune", "book_count": 3, "cover_book_id": 13},
         {"kind": "book", "book_id": 11},
-        {"kind": "series", "series_id": 2, "name": "Foundation", "book_count": 2},
+        {"kind": "series", "series_id": 2, "name": "Foundation", "book_count": 2, "cover_book_id": 16},
         {"kind": "book", "book_id": 14},
+    ]
+
+
+@pytest.mark.unit
+def test_prefers_numbered_volume_over_missing_series_index_for_cover():
+    rows = [
+        (40, 7, "Shadow Slave", None),
+        (41, 7, "Shadow Slave", 10.0),
+        (42, 7, "Shadow Slave", 1.0),
+        (43, 7, "Shadow Slave", 2.0),
+    ]
+    entries, total_books = build_grouped_entries(rows)
+
+    assert total_books == 4
+    assert entries == [
+        {"kind": "series", "series_id": 7, "name": "Shadow Slave", "book_count": 4, "cover_book_id": 42},
     ]
 
 
@@ -56,7 +72,7 @@ def test_deduplicates_repeated_book_rows_without_inflating_counts():
 
     assert total_books == 3
     assert entries == [
-        {"kind": "series", "series_id": 5, "name": "Expanse", "book_count": 2},
+        {"kind": "series", "series_id": 5, "name": "Expanse", "book_count": 2, "cover_book_id": 20},
         {"kind": "book", "book_id": 22},
     ]
 
@@ -64,8 +80,8 @@ def test_deduplicates_repeated_book_rows_without_inflating_counts():
 @pytest.mark.unit
 def test_whitespace_series_name_treated_as_standalone():
     rows = [
-        (30, 9, "   "),
-        (31, None, "Orphan"),
+        (30, 9, "   ", 1.0),
+        (31, None, "Orphan", None),
     ]
     entries, total_books = build_grouped_entries(rows)
 

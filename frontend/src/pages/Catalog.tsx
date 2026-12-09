@@ -1552,7 +1552,7 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
           data-testid="catalog-grid"
           data-catalog-column-count={columnCount}
           data-virtualized-grid={usesGrid && !isGroupedLibrary ? 'true' : undefined}
-          className={`${styles.grid} ${styles[`density_${density}`]}`}
+          className={`${styles.grid} ${styles[`density_${density}`]}${isGroupedLibrary ? ` ${styles.gridGrouped}` : ''}`}
         >
           {isFirstLoad && (
             <div className={styles.gridLoading}>

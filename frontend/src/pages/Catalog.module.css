@@ -124,6 +124,7 @@
 .grid.density_comfortable { --catalog-grid-min: 180px; }
 .grid.density_compact { --catalog-grid-gap: var(--sp-4); --catalog-grid-min: 140px; }
 .grid.density_dense { --catalog-grid-gap: var(--sp-3); --catalog-grid-min: 110px; }
+.gridGrouped { row-gap: var(--catalog-grid-gap); }
 .seriesGroup {
   grid-column: 1 / -1;
   min-width: 0;
@@ -151,8 +152,8 @@
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(var(--catalog-grid-min), 1fr));
   column-gap: var(--catalog-grid-gap);
-  row-gap: 0;
-  padding: var(--sp-3);
+  row-gap: var(--catalog-grid-gap);
+  padding: var(--sp-4);
 }
 .virtualRow {
   display: grid;

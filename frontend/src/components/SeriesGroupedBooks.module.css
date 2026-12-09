@@ -1,0 +1,225 @@
+/* Series entry inside the catalog / global-library CSS grid.
+   Collapsed: occupies a single grid cell styled like a normal BookCard (Book 1
+   cover with a subtle stacked-card silhouette and volume count pill).
+   Expanded ([open]): spans the full grid width with a compact header bar and
+   the series' volume grid underneath. */
+
+.seriesDetails {
+  grid-column: auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.seriesDetails > summary {
+  list-style: none;
+  cursor: pointer;
+  outline: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.seriesDetails > summary::-webkit-details-marker {
+  display: none;
+}
+
+/* --- Collapsed: looks like a BookCard in the grid --- */
+.cardSummary {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  width: 100%;
+  text-align: start;
+  color: inherit;
+}
+
+.coverStack {
+  position: relative;
+  border-radius: var(--r-md);
+  transition:
+    transform var(--dur-base) var(--ease-out),
+    box-shadow var(--dur-base) var(--ease-out);
+  outline: 2px solid transparent;
+  outline-offset: 2px;
+}
+
+/* Subtle stacked-pages hint behind the cover so series read as a collection
+   while keeping the exact BookCard footprint. */
+.coverStack::before,
+.coverStack::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  pointer-events: none;
+  transition: transform var(--dur-base) var(--ease-out);
+}
+
+.coverStack::before {
+  transform: translate(5px, -5px) scale(0.96);
+  opacity: 0.45;
+  z-index: 0;
+}
+
+.coverStack::after {
+  transform: translate(2.5px, -2.5px) scale(0.98);
+  opacity: 0.72;
+  z-index: 1;
+}
+
+.coverFace {
+  position: relative;
+  z-index: 2;
+  border-radius: var(--r-md);
+  overflow: hidden;
+  box-shadow: var(--elev-1);
+}
+
+@media (hover: hover) {
+  .seriesDetails:not([open]) > summary:hover .coverStack {
+    transform: translateY(-4px);
+    box-shadow: var(--elev-3);
+    outline-color: var(--accent);
+  }
+  .seriesDetails:not([open]) > summary:hover .coverStack::before {
+    transform: translate(7px, -7px) scale(0.96);
+  }
+  .seriesDetails:not([open]) > summary:hover .coverStack::after {
+    transform: translate(3.5px, -3.5px) scale(0.98);
+  }
+}
+
+.seriesDetails:not([open]) > summary:focus-visible .coverStack {
+  transform: translateY(-4px);
+  box-shadow: var(--elev-3);
+  outline-color: var(--accent);
+}
+
+.countBadge {
+  position: absolute;
+  left: var(--sp-2);
+  bottom: var(--sp-2);
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: var(--r-full);
+  background: rgba(15, 23, 42, 0.86);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #f8fafc;
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-semi);
+  line-height: 1.2;
+  backdrop-filter: blur(4px);
+  pointer-events: none;
+}
+
+.info {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+
+.title {
+  font-family: var(--font-display);
+  font-size: var(--fs-base);
+  min-height: 2.6em;
+  color: var(--text);
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  line-height: var(--lh-snug);
+}
+
+.author {
+  font-size: var(--fs-sm);
+  color: var(--text-muted);
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+}
+
+/* --- Expanded: spans full grid width --- */
+.seriesDetails[open] {
+  grid-column: 1 / -1;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-1);
+}
+
+.openHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  min-height: 56px;
+  padding: var(--sp-2) var(--sp-4);
+  border-bottom: 1px solid var(--border);
+  color: var(--text);
+}
+
+.openHeader:hover {
+  background: var(--surface-2);
+}
+
+.seriesDetails[open] > summary:focus-visible .openHeader {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: -2px;
+}
+
+.openHeaderLeft {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  min-width: 0;
+}
+
+.openThumb {
+  width: 28px;
+  flex-shrink: 0;
+  border-radius: var(--r-sm);
+  overflow: hidden;
+}
+
+.openTitles {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.openName {
+  font-family: var(--font-display);
+  font-size: var(--fs-base);
+  font-weight: var(--fw-medium);
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.openAuthor {
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.openHeaderRight {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-shrink: 0;
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+}
+
+.loadingBox {
+  grid-column: 1 / -1;
+  padding: var(--sp-4) 0;
+}

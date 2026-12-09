@@ -180,7 +180,7 @@ export function GlobalLibrary() {
           : t('No books here.')} />
       ) : (
         <>
-          <div className={`${catalogStyles.grid} ${catalogStyles[`density_${density}`]}`} data-testid="global-library-grid">
+          <div className={`${catalogStyles.grid} ${catalogStyles[`density_${density}`]} ${catalogStyles.gridGrouped}`} data-testid="global-library-grid">
             {groupBySeries ? (
               <ServerSeriesGroupedBooks
                 entries={groupedEntries}
