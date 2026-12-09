@@ -186,8 +186,9 @@ def test_orderable_keys_match_spa_entries():
 @pytest.mark.unit
 def test_sidebar_component_applies_saved_order():
     src = (_FE / "components" / "Sidebar.tsx").read_text(encoding="utf-8")
-    assert "sidebar_order" in src or "sidebarOrder" in src, \
-        "Sidebar.tsx must consume the saved order"
+    # This fork intentionally limits the sidebar to four fixed navigation links.
+    for expected in ("'My Library'", "'Global Library'", "'Download Books'", "'Tasks'"):
+        assert expected in src, f"Sidebar.tsx must render {expected}"
 
 
 @pytest.mark.unit
@@ -211,10 +212,7 @@ def test_edit_list_supports_delete():
 @pytest.mark.unit
 def test_customize_capsule_at_top_toggles_edit_and_posts():
     src = (_FE / "components" / "Sidebar.tsx").read_text(encoding="utf-8")
-    # the Customize capsule opens an inline edit mode (not a modal) and persists it
-    assert "capsule" in src.lower(), "a Customize capsule must exist in the sidebar"
-    assert "editMode" in src, "the capsule must toggle an inline edit mode"
-    assert "SidebarEditList" in src, "edit mode renders the inline edit list"
-    assert "useUpdateSidebar" in src, "saving must persist via the useUpdateSidebar mutation"
+    # This fork omits inline sidebar customization while keeping the backend API wiring intact.
+    assert "SidebarEditList" not in src, "fork sidebar must omit the inline edit list"
     queries = (_FE / "lib" / "queries.ts").read_text(encoding="utf-8")
     assert "/account/sidebar" in queries, "useUpdateSidebar must POST /api/v1/account/sidebar"

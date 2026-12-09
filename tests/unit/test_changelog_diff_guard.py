@@ -267,9 +267,10 @@ def test_the_ledger_mixed_with_shipping_code_still_requires_an_entry():
     assert "shipping paths" in errors[0]
 
 
-def test_ci_image_verdict_harness_is_non_shipping():
+def test_image_workflows_and_verification_harness_are_non_shipping():
     assert changelog_requirement_errors(
         [
+            ".github/workflows/docker-image-build-release.yml",
             ".github/workflows/docker-image-build-dev.yml",
             ".github/workflows/tests.yml",
             "scripts/alias-e2e-image.sh",
@@ -278,6 +279,12 @@ def test_ci_image_verdict_harness_is_non_shipping():
             "tests/unit/test_ci_e2e_commit_gate.py",
         ]
     ) == []
+
+
+def test_mixing_image_workflow_changes_with_shipping_code_requires_a_fragment():
+    assert changelog_requirement_errors(
+        [".github/workflows/docker-image-build-release.yml", "cps/web.py"]
+    )
 
 
 def test_unlisted_github_paths_and_top_level_dotfiles_are_not_blanket_exempt():

@@ -21707,6 +21707,26 @@ msgstr "Exposer les étagères sélectionnées dans OPDS"
 msgid "Show Read/Unread Section"
 msgstr "Afficher la section Lu / Non lu"
 
+#: cps/spa_strings.py
+msgid "Library view"
+msgstr "Vue de la bibliothèque"
+
+#: cps/spa_strings.py
+msgid "By series"
+msgstr "Par série"
+
+#: cps/spa_strings.py
+msgid "Flat list"
+msgstr "Liste simple"
+
+#: cps/spa_strings.py
+msgid "Download Books"
+msgstr "Télécharger les livres"
+
+#: cps/spa_strings.py
+msgid "Drop books on a shelf"
+msgstr "Déposez des livres sur une étagère"
+
 #~ msgid "title"
 #~ msgstr "titre"
 

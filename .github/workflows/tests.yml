@@ -376,16 +376,13 @@ jobs:
           # than the release CDN, which intermittently 404s the Actions egress.
           # Contributors build without it and fall back to the CDN (see Dockerfile).
           #
-          # Fork PRs take that same contributor fallback. The mirror package is
-          # private and a fork's GITHUB_TOKEN is read-only and scoped to the
-          # fork, so `packages: read` does not reach it: the GHCR login above
-          # succeeds and the manifest HEAD still 403s, failing the build at the
-          # Python base image before the Dockerfile is read (#1263). Everything
-          # else — pushes, tags, workflow_dispatch, same-repo PRs — has no
-          # `pull_request` payload or `fork == false`, so it still resolves to
-          # `ghcr`. Pinned byte-for-byte by tests/unit/test_dockerfile_contributor_build.py.
+          # Fork builds use the public upstream assets: fork PRs cannot pull
+          # the private mirror, and this standalone fork also has no mirror of
+          # its own. Only builds in the upstream repository with a same-repo
+          # context select GHCR. Pinned byte-for-byte by
+          # tests/unit/test_dockerfile_contributor_build.py.
           build-args: |
-            PBS_SOURCE=${{ github.event.pull_request.head.repo.fork == true && 'upstream' || 'ghcr' }}
+            PBS_SOURCE=${{ github.repository != 'new-usemame/Calibre-Web-NextGen' && 'upstream' || github.event.pull_request.head.repo.fork == true && 'upstream' || 'ghcr' }}
 
       - name: Set test UID/GID
         run: |

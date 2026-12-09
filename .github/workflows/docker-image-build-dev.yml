@@ -163,6 +163,7 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.event.pull_request.head.sha || github.ref }}
       - name: Ensure python-build-standalone mirror exists
+        if: github.repository == 'new-usemame/Calibre-Web-NextGen'
         env:
           GHCR_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
         run: bash scripts/ensure-python-mirror.sh
@@ -295,14 +296,13 @@ jobs:
           # "Compose docker outputs" step above, which conditionally
           # includes the DockerHub image name when DOCKERHUB_PUSH_ENABLED.
           outputs: ${{ env.DOCKER_BUILD_OUTPUTS }}
-          # Same-repository/main builds use the GHCR mirror rather than the
-          # flaky release CDN. Keep the selector fork-aware even though the
-          # build gate already excludes forks: the recovery gate must never
-          # make the private mirror reachable if its classification regresses.
+          # Builds in the upstream repository use its GHCR mirror. Fork builds
+          # use public upstream assets because the private package is not
+          # available in this repository.
           build-args: |
             BUILD_DATE=${{ github.event.repository.updated_at }}
             VERSION=DEV_BUILD-${{ env.IMAGE_TAG }}-${{ vars.CURRENT_DEV_BUILD_NUM }}
-            PBS_SOURCE=${{ github.event.pull_request.head.repo.fork == true && 'upstream' || 'ghcr' }}
+            PBS_SOURCE=${{ github.repository != 'new-usemame/Calibre-Web-NextGen' && 'upstream' || github.event.pull_request.head.repo.fork == true && 'upstream' || 'ghcr' }}
 
       # --- 4. Export Digest for Merge Job ---
       - name: Export digest
@@ -450,14 +450,13 @@ jobs:
           # "Compose docker outputs" step below, which conditionally
           # includes the DockerHub image name when DOCKERHUB_PUSH_ENABLED.
           outputs: ${{ env.DOCKER_BUILD_OUTPUTS }}
-          # Same-repository/main builds use the GHCR mirror rather than the
-          # flaky release CDN. Keep the selector fork-aware even though the
-          # build gate already excludes forks: the recovery gate must never
-          # make the private mirror reachable if its classification regresses.
+          # Builds in the upstream repository use its GHCR mirror. Fork builds
+          # use public upstream assets because the private package is not
+          # available in this repository.
           build-args: |
             BUILD_DATE=${{ github.event.repository.updated_at }}
             VERSION=DEV_BUILD-${{ env.IMAGE_TAG }}-${{ vars.CURRENT_DEV_BUILD_NUM }}
-            PBS_SOURCE=${{ github.event.pull_request.head.repo.fork == true && 'upstream' || 'ghcr' }}
+            PBS_SOURCE=${{ github.repository != 'new-usemame/Calibre-Web-NextGen' && 'upstream' || github.event.pull_request.head.repo.fork == true && 'upstream' || 'ghcr' }}
 
       # --- 4. Rotate Cache (Prevent Infinite Growth) ---
       - name: Move cache
