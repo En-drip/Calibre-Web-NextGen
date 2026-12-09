@@ -50,3 +50,14 @@ test('books without a non-empty series remain individual entries in input order'
     { kind: 'series', name: 'Series', books: [two, one] },
   ]);
 });
+
+test('a series with only one book stays an individual book entry', () => {
+  const solo = book(10, 'Solo Series', 1);
+  const first = book(11, 'Multi Series', 1);
+  const second = book(12, 'Multi Series', 2);
+
+  assert.deepEqual(groupBooksBySeries([solo, second, first]), [
+    { kind: 'book', book: solo },
+    { kind: 'series', name: 'Multi Series', books: [first, second] },
+  ]);
+});

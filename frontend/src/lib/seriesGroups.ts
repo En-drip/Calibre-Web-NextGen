@@ -23,6 +23,10 @@ export function groupBooksBySeries(books: Book[]): SeriesGroupEntry[] {
     } else if (!emitted.has(series)) {
       emitted.add(series);
       const members = groups.get(series)!;
+      if (members.length < 2) {
+        entries.push({ kind: 'book', book: members[0] });
+        continue;
+      }
       members.sort((a, b) => {
         const left = a.series_index ?? Number.POSITIVE_INFINITY;
         const right = b.series_index ?? Number.POSITIVE_INFINITY;
