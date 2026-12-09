@@ -67,7 +67,13 @@ def build_grouped_entries(
         else:
             entries.append({"kind": "book", "book_id": book_id})
 
-    return entries, len(seen_books)
+    resolved = [
+        {"kind": "book", "book_id": entry["cover_book_id"]}
+        if entry["kind"] == "series" and entry["book_count"] < 2
+        else entry
+        for entry in entries
+    ]
+    return resolved, len(seen_books)
 
 
 def slice_grouped_entries(

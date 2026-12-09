@@ -93,6 +93,22 @@ def test_whitespace_series_name_treated_as_standalone():
 
 
 @pytest.mark.unit
+def test_single_book_series_renders_as_standalone_book():
+    rows = [
+        (50, 8, "Solo Series", 1.0),
+        (51, 9, "Real Series", 2.0),
+        (52, 9, "Real Series", 1.0),
+    ]
+    entries, total_books = build_grouped_entries(rows)
+
+    assert total_books == 3
+    assert entries == [
+        {"kind": "book", "book_id": 50},
+        {"kind": "series", "series_id": 9, "name": "Real Series", "book_count": 2, "cover_book_id": 52},
+    ]
+
+
+@pytest.mark.unit
 def test_slice_grouped_entries_paginates_cleanly():
     entries = [{"kind": "book", "book_id": idx} for idx in range(1, 6)]
 
