@@ -72,4 +72,4 @@ jobs:
             tests/unit/test_series_groups_api.py
 
       - name: Run fork series-grouping unit tests
-        run: pytest tests/unit/test_series_groups_api.py -v
+        run: pytest --noconftest tests/unit/test_series_groups_api.py -v
