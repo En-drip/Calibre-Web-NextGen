@@ -230,25 +230,40 @@ def list_grouped_library():
 
     query = _join_sort(query, sort_context)
     rows = (
-        query.with_entities(db.Books.id, db.Series.id, db.Series.name)
+        query.with_entities(
+            db.Books.id, db.Series.id, db.Series.name, db.Books.series_index
+        )
         .order_by(*order)
         .all()
     )
     entries_meta, total_books = build_grouped_entries(rows)
     page_meta = slice_grouped_entries(entries_meta, page, per_page)
 
-    standalone_ids = [
-        entry["book_id"] for entry in page_meta if entry["kind"] == "book"
-    ]
+    page_book_ids = []
+    for entry in page_meta:
+        if entry["kind"] == "book":
+            page_book_ids.append(entry["book_id"])
+        elif entry.get("cover_book_id") is not None:
+            page_book_ids.append(entry["cover_book_id"])
+
     hydrated_by_id = {
         item["id"]: item
-        for item in _hydrate_books(standalone_ids, scope=scope, hidden_ids=hidden_ids)
+        for item in _hydrate_books(page_book_ids, scope=scope, hidden_ids=hidden_ids)
     }
 
     entries = []
     for entry in page_meta:
         if entry["kind"] == "series":
-            entries.append(entry)
+            cover_book = hydrated_by_id.get(entry.get("cover_book_id"))
+            entries.append({
+                "kind": "series",
+                "series_id": entry["series_id"],
+                "name": entry["name"],
+                "book_count": entry["book_count"],
+                "cover_book_id": entry.get("cover_book_id"),
+                "cover_url": cover_book["cover_url"] if cover_book else None,
+                "authors": cover_book["authors"] if cover_book else [],
+            })
         else:
             book = hydrated_by_id.get(entry["book_id"])
             if book is not None:

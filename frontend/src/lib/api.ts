@@ -341,7 +341,15 @@ export interface BooksPage {
 }
 
 export type GroupedLibraryEntry =
-  | { kind: 'series'; series_id: number; name: string; book_count: number }
+  | {
+      kind: 'series';
+      series_id: number;
+      name: string;
+      book_count: number;
+      cover_book_id?: number | null;
+      cover_url?: string | null;
+      authors?: string[];
+    }
   | { kind: 'book'; book: Book };
 
 export interface GroupedLibraryPage {

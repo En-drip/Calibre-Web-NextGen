@@ -6,22 +6,38 @@ from __future__ import annotations
 from typing import Any, Iterable, Sequence, Tuple
 
 
+def _cover_rank(series_index: float | None, book_id: int) -> Tuple[int, float, int]:
+    """Order key picking the lowest series_index (Book 1) with None last."""
+    if series_index is None:
+        return (1, float("inf"), book_id)
+    try:
+        numeric = float(series_index)
+    except (TypeError, ValueError):
+        return (1, float("inf"), book_id)
+    return (0, numeric, book_id)
+
+
 def build_grouped_entries(
-    rows: Iterable[Tuple[int, int | None, str | None]],
+    rows: Iterable[Tuple[Any, ...]],
 ) -> Tuple[list[dict[str, Any]], int]:
-    """Group ordered ``(book_id, series_id, series_name)`` rows by series.
+    """Group ordered ``(book_id, series_id, series_name[, series_index])`` rows.
 
     Each book is counted at most once (preserving the first occurrence in the
     caller's sort order). Books belonging to a non-empty series collapse into a
     single series entry placed where the series' highest-ranked book appears,
-    carrying the exact ``book_count`` across the entire filtered result set.
+    carrying the exact ``book_count`` across the entire filtered result set and
+    ``cover_book_id`` pointing to the lowest ``series_index`` volume (Book 1).
     Standalone books stay at their original position.
     """
     seen_books: set[int] = set()
     series_entries: dict[int, dict[str, Any]] = {}
+    series_best_rank: dict[int, Tuple[int, float, int]] = {}
     entries: list[dict[str, Any]] = []
 
-    for raw_book_id, raw_series_id, raw_series_name in rows:
+    for row in rows:
+        raw_book_id, raw_series_id, raw_series_name = row[0], row[1], row[2]
+        raw_series_index = row[3] if len(row) > 3 else None
+
         book_id = int(raw_book_id)
         if book_id in seen_books:
             continue
@@ -30,6 +46,7 @@ def build_grouped_entries(
         series_name = (raw_series_name or "").strip()
         if raw_series_id is not None and series_name:
             series_id = int(raw_series_id)
+            rank = _cover_rank(raw_series_index, book_id)
             existing = series_entries.get(series_id)
             if existing is None:
                 entry = {
@@ -37,11 +54,16 @@ def build_grouped_entries(
                     "series_id": series_id,
                     "name": series_name,
                     "book_count": 1,
+                    "cover_book_id": book_id,
                 }
                 series_entries[series_id] = entry
+                series_best_rank[series_id] = rank
                 entries.append(entry)
             else:
                 existing["book_count"] += 1
+                if rank < series_best_rank[series_id]:
+                    series_best_rank[series_id] = rank
+                    existing["cover_book_id"] = book_id
         else:
             entries.append({"kind": "book", "book_id": book_id})
 

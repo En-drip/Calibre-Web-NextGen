@@ -39,7 +39,15 @@ async function interceptListings(page: Page, scope: 'my' | 'global', books: List
       contentType: 'application/json',
       json: {
         entries: [
-          { kind: 'series', series_id: seriesId, name: 'E2E Ordered Series', book_count: 2 },
+          {
+            kind: 'series',
+            series_id: seriesId,
+            name: 'E2E Ordered Series',
+            book_count: 2,
+            cover_book_id: books[1].id,
+            cover_url: (books[1].cover_url as string | null | undefined) ?? null,
+            authors: (books[1].authors as string[] | undefined) ?? [],
+          },
           { kind: 'book', book: books[2] },
         ],
         page: 1,
