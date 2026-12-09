@@ -67,22 +67,8 @@ test('a viewer creates and manages ordinary and smart shelves without shelf-edit
     await expect(page.getByRole('heading', { level: 1 })).toContainText(smartName);
     smartId = Number(page.url().match(/\/magic\/(\d+)/)?.[1]);
     expect(smartId).toBeGreaterThan(0);
-    // No reload: the sidebar list must refresh after creating a smart shelf.
-    if (testInfo.project.name === 'mobile') await page.getByRole('button', { name: 'Open navigation', exact: true }).click();
-    else await page.getByRole('navigation', { name: 'Browse', exact: true }).hover();
-    await expect(page.getByRole('navigation', { name: 'Browse', exact: true }).getByRole('link', { name: smartName, exact: true })).toBeVisible();
-    const nav = page.getByRole('navigation', { name: 'Browse', exact: true });
-    const toggle = nav.getByRole('button', { name: 'Toggle smart shelf list', exact: true });
-    await toggle.focus();
-    await page.keyboard.press('Enter');
-    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
-    await expect(nav.getByRole('link', { name: smartName, exact: true })).toBeHidden();
-    await page.reload();
-    if (testInfo.project.name === 'mobile') await page.getByRole('button', { name: 'Open navigation', exact: true }).click();
-    else await nav.hover();
-    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
-    await toggle.click();
-    await expect(nav.getByRole('link', { name: smartName, exact: true })).toBeVisible();
+    const browseNav = page.getByRole('navigation', { name: 'Browse', exact: true });
+    await expect(browseNav.getByRole('link', { name: smartName, exact: true })).toHaveCount(0);
     await page.goto('/app/magic');
     await expect(page.getByRole('link', { name: `Settings for ${smartName}`, exact: true })).toBeVisible();
     await screenshots(page, testInfo, 'smart-shelf-overview');

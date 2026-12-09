@@ -3,6 +3,8 @@ import { useEffect, useState } from 'react';
 import { Search } from 'lucide-react';
 import { Link, useLocation, useSearch } from 'wouter';
 import { BookCard } from '../components/BookCard';
+import { LibraryGroupingToggle } from '../components/LibraryGroupingToggle';
+import { SeriesGroupedBooks } from '../components/SeriesGroupedBooks';
 import { EmptyState } from '../components/EmptyState';
 import { Spinner, SpinnerCentered } from '../components/Spinner';
 import { ApiError, type Book } from '../lib/api';
@@ -33,6 +35,7 @@ export function GlobalLibrary() {
   const initial = new URLSearchParams(rawSearch);
   const [onlyMissing, setOnlyMissing] = usePersistentBool(
     'cwng:global-unowned-v1', initial.get('scope') === 'unowned');
+  const [groupBySeries, setGroupBySeries] = usePersistentBool('cwng:library-group-by-series-v1', true);
   const [query, setQuery] = useState(initial.get('q') ?? '');
   const [search, setSearch] = useState(initial.get('q') ?? '');
   const [sort, setSort] = useState('new');
@@ -92,6 +95,18 @@ export function GlobalLibrary() {
     onSuccess: () => announce(t('Added to your library')),
     onError: () => announce(t('Could not add the book. Please try again.'), { assertive: true }),
   });
+  const renderBook = (book: Book) => {
+    const owned = book.in_my_library !== false;
+    return <BookCard key={book.id} book={book} membership={owned ? 'owned' : 'unowned'}
+      detailsEnabled
+      canRead={owned && !!me?.role?.viewer}
+      hideActions={cardActionsHidden}
+      hideReadingTags={readingTagsHidden}
+      hideShelfTags={shelfBadgesHidden}
+      customColumnDefinitions={customColumns}
+      onAddToLibrary={owned ? undefined : addBook}
+      addPending={add.isPending && add.variables === book.id} />;
+  };
 
   return (
     <main className={catalogStyles.container} data-testid="global-library-page">
@@ -103,6 +118,7 @@ export function GlobalLibrary() {
 
       <div className={catalogStyles.toolbar}>
         <BookListExport disabled={listing.isLoading || listing.isPlaceholderData || !!listing.error} source={{ source: 'global', params: { search, sort, filter } }} />
+        <LibraryGroupingToggle grouped={groupBySeries} onChange={setGroupBySeries} />
 
         <div className={styles.scope} role="group" aria-label={t('Library scope')}>
           <button type="button" aria-pressed={!onlyMissing} onClick={() => setOnlyMissing(false)}>{t('All')}</button>
@@ -133,19 +149,13 @@ export function GlobalLibrary() {
           : t('No books here.')} />
       ) : (
         <>
-          <div className={`${catalogStyles.grid} ${catalogStyles[`density_${density}`]}`}>
-            {books.map((book) => {
-              const owned = book.in_my_library !== false;
-              return <BookCard key={book.id} book={book} membership={owned ? 'owned' : 'unowned'}
-                detailsEnabled
-                canRead={owned && !!me?.role?.viewer}
-                hideActions={cardActionsHidden}
-                hideReadingTags={readingTagsHidden}
-                hideShelfTags={shelfBadgesHidden}
-                customColumnDefinitions={customColumns}
-                onAddToLibrary={owned ? undefined : addBook}
-                addPending={add.isPending && add.variables === book.id} />;
-            })}
+          <div className={`${catalogStyles.grid} ${catalogStyles[`density_${density}`]}`} data-testid="global-library-grid">
+            {groupBySeries ? (
+              <SeriesGroupedBooks books={books}
+                groupClassName={catalogStyles.seriesGroup}
+                groupBooksClassName={catalogStyles.seriesGroupBooks}
+                renderBook={renderBook} />
+            ) : books.map(renderBook)}
           </div>
           {hasMore && <div className={catalogStyles.loadMore}>
             <button type="button" className={catalogStyles.loadMoreButton} disabled={listing.isFetching}

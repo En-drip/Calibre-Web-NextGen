@@ -3135,6 +3135,26 @@ msgid "Library scope"
 msgstr ""
 
 #: cps/spa_strings.py
+msgid "Library view"
+msgstr ""
+
+#: cps/spa_strings.py
+msgid "By series"
+msgstr ""
+
+#: cps/spa_strings.py
+msgid "Flat list"
+msgstr ""
+
+#: cps/spa_strings.py
+msgid "Download Books"
+msgstr ""
+
+#: cps/spa_strings.py
+msgid "Drop books on a shelf"
+msgstr ""
+
+#: cps/spa_strings.py
 msgid "My selection"
 msgstr ""
 

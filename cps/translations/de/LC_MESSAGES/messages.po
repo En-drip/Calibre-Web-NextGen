@@ -3444,6 +3444,26 @@ msgid "Library scope"
 msgstr "Umfang der Bibliothek"
 
 #: cps/spa_strings.py
+msgid "Library view"
+msgstr "Bibliotheksansicht"
+
+#: cps/spa_strings.py
+msgid "By series"
+msgstr "Nach Reihen"
+
+#: cps/spa_strings.py
+msgid "Flat list"
+msgstr "Flache Liste"
+
+#: cps/spa_strings.py
+msgid "Download Books"
+msgstr "Bücher herunterladen"
+
+#: cps/spa_strings.py
+msgid "Drop books on a shelf"
+msgstr "Bücher auf ein Regal ziehen"
+
+#: cps/spa_strings.py
 msgid "My selection"
 msgstr "Meine Auswahl"
 

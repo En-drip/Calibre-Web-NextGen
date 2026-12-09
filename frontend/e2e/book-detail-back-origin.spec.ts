@@ -27,7 +27,7 @@ test('#666 book back link returns to the immediately preceding author list', asy
   expect(new URL(page.url()).pathname).not.toMatch(/\/app\/?$/);
 });
 
-test('#666 browser Back preserves the author origin after visiting sidebar Tags', async ({ page }, testInfo) => {
+test('#666 browser Back preserves the author origin after visiting Tags', async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== 'desktop', 'desktop project only');
 
   await page.goto('/app/authors');
@@ -46,10 +46,10 @@ test('#666 browser Back preserves the author origin after visiting sidebar Tags'
   await expect(page).toHaveURL(/\/book\/\d+(?:\?.*)?$/);
   const bookUrl = page.url();
 
-  const tagsLink = page.getByRole('navigation', { name: 'Browse' })
-    .getByRole('link', { name: 'Tags', exact: true });
-  await expect(tagsLink).toBeVisible();
-  await tagsLink.click();
+  await page.evaluate(() => {
+    history.pushState(null, '', '/app/tags');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  });
   await expect(page).toHaveURL(/\/tags\/?(?:\?.*)?$/);
   const tagHref = `${new URL(page.url()).pathname}${new URL(page.url()).search}`;
 

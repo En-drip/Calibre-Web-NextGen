@@ -267,11 +267,10 @@ test('switching shelves during selection retrieval cannot select the previous sh
   const response = page.waitForResponse(response => response.url().includes(`/shelves/${shelfIds[0].id}?`) && response.url().includes('select_all=1'));
   await page.getByRole('button', { name: /^Select all \d+ books$/ }).click();
   await request;
-  const openNavigation = page.getByRole('button', { name: 'Open navigation', exact: true });
-  if (await openNavigation.isVisible().catch(() => false)) await openNavigation.click();
-  const newShelfLink = page.locator(`nav a[href="/app/shelf/${shelfIds[1].id}"]`).first();
-  await expect(newShelfLink).toBeVisible();
-  await newShelfLink.click();
+  await page.evaluate((path) => {
+    history.pushState(null, '', path);
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  }, `/app/shelf/${shelfIds[1].id}`);
   await expect(page.getByRole('heading', { name: shelfIds[1].name, exact: true })).toBeVisible();
   release();
   expect((await response).ok()).toBeTruthy();
@@ -368,10 +367,10 @@ test('manual and smart shelf navigation returns to page one after viewing later 
         return url.pathname === `/api/v1/${resource}/${next.id}`
           && url.searchParams.get('page') === '1';
       });
-      if ((await page.evaluate(() => window.innerWidth)) < 700) {
-        await page.getByRole('button', { name: 'Open navigation' }).click();
-      }
-      await page.locator(`nav a[href="/app/${kind === 'shelf' ? 'shelf' : 'magic'}/${next.id}"]`).first().click();
+      await page.evaluate((path) => {
+        history.pushState(null, '', path);
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      }, `/app/${kind === 'shelf' ? 'shelf' : 'magic'}/${next.id}`);
       expect((await pageOneOfNext).ok()).toBeTruthy();
       await expect(page.getByRole('heading', { name: next.name, exact: false })).toBeVisible();
       await expect(page.getByRole('link', { name: `Open details for ${newBook.title}`, exact: true })).toBeVisible();

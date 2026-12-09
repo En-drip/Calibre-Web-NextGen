@@ -207,29 +207,12 @@ test('book detail exposes imported name, tag disclosure, and semantic progress',
   }
 });
 
-test('Customize panel can restore hidden Table view', async ({ page }) => {
+test('Table view remains directly available while omitted from Browse navigation', async ({ page }) => {
   await page.goto('/app');
-  // The Customize control lives in the sidebar, which is a drawer at mobile
-  // widths — the button exists in the DOM but never becomes visible, so the
-  // click times out at 45s. Open the drawer first when it is there. (Same
-  // shape as the collapsed search field; the suite's sidebar spec already
-  // drives the hamburger this way.)
-  //
-  // Wait for catalog content BEFORE probing for the hamburger: the TopBar
-  // mounts asynchronously after goto resolves, and isVisible() is a one-shot
-  // probe — under CI load it ran before the hamburger existed, skipped the
-  // click, and the Customize click then retried against a closed drawer for
-  // the full 45s (first attempt on #2006's run; the retry, warm, took 1.1s).
-  // mobile.spec.ts's drawer spec uses this same content-first ordering.
-  await expect(page.locator('a[href*="/book/"]').first()).toBeVisible();
-  const hamburger = page.getByRole('button', { name: /open navigation/i });
-  if (await hamburger.isVisible().catch(() => false)) await hamburger.click();
-  await page.getByRole('button', { name: 'Customize navigation' }).click();
-  const table = page.getByRole('checkbox', { name: 'Show Table view' });
-  await expect(table).toBeVisible();
-  if (!(await table.isChecked())) await table.check();
-  await page.getByRole('button', { name: 'Done' }).click();
-  await expect(page.getByRole('link', { name: 'Table view' })).toBeVisible();
+  await expect(page.getByRole('navigation', { name: 'Browse' }).getByRole('link', { name: 'Table view' }))
+    .toHaveCount(0);
+  await page.goto('/app/table');
+  await expect(page.getByRole('heading', { name: 'Table view', level: 1 })).toBeVisible();
 });
 
 test('login presents magic link and every configured provider in one named row', async ({ page }) => {

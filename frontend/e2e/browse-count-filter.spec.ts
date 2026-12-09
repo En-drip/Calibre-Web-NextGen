@@ -113,12 +113,12 @@ test('minimum-books control is scoped to Authors and Series', async ({ page }) =
   await expect(page.getByRole('textbox', { name: 'Minimum books' })).toHaveCount(0);
 });
 
-test('minimum books stay scoped while navigating browse lists from the sidebar', async ({ page }) => {
-  const navigateFromSidebar = async (label: 'Authors' | 'Series' | 'Tags') => {
-    if (test.info().project.name === 'mobile') {
-      await page.getByRole('button', { name: 'Open navigation' }).click();
-    }
-    await page.getByRole('link', { name: label, exact: true }).first().click();
+test('minimum books stay scoped while navigating between browse lists', async ({ page }) => {
+  const navigateToBrowse = async (plural: 'authors' | 'series' | 'tags') => {
+    await page.evaluate((path) => {
+      history.pushState(null, '', path);
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    }, `/app/${plural}`);
   };
   const authors = await (await page.request.get('/api/v1/authors')).json() as { items: Entity[] };
   const series = await (await page.request.get('/api/v1/series')).json() as { items: Entity[] };
@@ -130,18 +130,18 @@ test('minimum books stay scoped while navigating browse lists from the sidebar',
   await minimum.fill('999');
   await expect(page.getByRole('status').filter({ hasText: `Showing 0 of ${authors.items.length}` })).toBeVisible();
 
-  await navigateFromSidebar('Series');
+  await navigateToBrowse('series');
   await expect(page.getByRole('heading', { name: 'Series', level: 1 })).toBeVisible();
   await expect(page.getByRole('textbox', { name: 'Minimum books' })).toHaveValue('');
   await expect(page.getByRole('status').filter({ hasText: `Showing ${series.items.length} of ${series.items.length}` })).toBeVisible();
   expect(await visibleRows(page)).toHaveLength(series.items.length);
 
-  await navigateFromSidebar('Tags');
+  await navigateToBrowse('tags');
   await expect(page.getByRole('heading', { name: 'Tags', level: 1 })).toBeVisible();
   await expect(page.getByRole('textbox', { name: 'Minimum books' })).toHaveCount(0);
   await expect(page.locator('main').last().getByRole('link')).toHaveCount(tags.items.length);
   expect(await page.locator('main [role="status"]').count()).toBe(0);
-  await navigateFromSidebar('Authors');
+  await navigateToBrowse('authors');
   await expect(page.getByRole('textbox', { name: 'Minimum books' })).toHaveValue('');
   await expect(page.getByRole('status').filter({ hasText: `Showing ${authors.items.length} of ${authors.items.length}` })).toBeVisible();
   expect(await visibleRows(page)).toHaveLength(authors.items.length);

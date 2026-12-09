@@ -1,0 +1,52 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import type { Book } from '../src/lib/api.ts';
+import { groupBooksBySeries } from '../src/lib/seriesGroups.ts';
+
+function book(id: number, series: string | null, series_index: number | null): Book {
+  return {
+    id,
+    title: `Book ${id}`,
+    authors: [],
+    series,
+    series_index,
+    cover_url: null,
+    formats: [],
+  };
+}
+
+test('series groups retain first-seen order and sort their books by series index', () => {
+  const grouped = groupBooksBySeries([
+    book(1, 'Second series', 2),
+    book(2, null, null),
+    book(3, 'First series', null),
+    book(4, 'Second series', 1),
+    book(5, 'First series', 1),
+    book(6, '   ', null),
+  ]);
+
+  assert.deepEqual(grouped.map((entry) => entry.kind === 'series' ? entry.name : entry.book.id), [
+    'Second series',
+    2,
+    'First series',
+    6,
+  ]);
+  assert.deepEqual(
+    grouped.filter((entry) => entry.kind === 'series').map((entry) => entry.books.map(({ id }) => id)),
+    [[4, 1], [5, 3]],
+  );
+});
+
+test('books without a non-empty series remain individual entries in input order', () => {
+  const noSeries = book(1, null, null);
+  const blankSeries = book(2, '  ', 1);
+  const one = book(3, 'Series', 2);
+  const two = book(4, ' Series ', 1);
+
+  assert.deepEqual(groupBooksBySeries([noSeries, blankSeries, one, two]), [
+    { kind: 'book', book: noSeries },
+    { kind: 'book', book: blankSeries },
+    { kind: 'series', name: 'Series', books: [two, one] },
+  ]);
+});

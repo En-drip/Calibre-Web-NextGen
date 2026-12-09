@@ -46,10 +46,6 @@ async function install(page: Page) {
   await page.route('**/api/v1/send-recipients', route => route.fulfill({ json: { others: [
     {id: 999, name: 'Another reader', emails: ['another-reader@example.invalid']},
   ] } }));
-  await page.route('**/api/v1/account/sidebar', route => {
-    const body = route.request().postDataJSON();
-    return route.fulfill({ json: {sidebar: body.visibility, sidebar_order: body.order} });
-  });
   await page.route('**/api/v1/books/*/send', async route => {
     targets.push(new URL(route.request().url()).pathname);
     writes.push(route.request().postDataJSON());
@@ -63,18 +59,11 @@ async function install(page: Page) {
   };
 }
 
-async function refreshIdentityWithoutLeavingBook(page: Page) {
-  // Saving isolated navigation transport exercises the app's real /me cache
-  // invalidation while BookDetail and its open panel remain mounted.
-  const opener = page.getByRole('button', {name: 'Open navigation', exact: true});
-  if (await opener.isVisible()) await opener.click();
-  else await page.locator('nav').first().hover();
-  await page.getByRole('button', {name: 'Customize navigation', exact: true}).click();
-  const refreshed = page.waitForResponse(response => response.url().endsWith('/api/v1/auth/me'));
-  await page.getByRole('button', {name: 'Done', exact: true}).click();
-  expect((await refreshed).ok()).toBe(true);
-  const closer = page.getByRole('button', {name: 'Close menu', exact: true});
-  if (await closer.isVisible()) await closer.click();
+async function refreshIdentityOnBookPage(page: Page) {
+  await page.reload();
+  await expect(page.getByTestId('book-actions-menu')).toBeVisible();
+  const action = page.getByTestId('book-actions').getByRole('button', { name: 'Send to e-reader', exact: true });
+  if (await action.isVisible()) await action.click();
 }
 
 async function navigateMountedBook(page: Page, id: number, title: string) {
@@ -154,21 +143,21 @@ test('send action follows delivery eligibility and permits an explicit recipient
   await expect.poll(() => rig.writes).toEqual([{ format: rig.format, convert: false, emails: 'manual-reader@example.invalid' }]);
 });
 
-test('mounted send form drops revoked eligibility and cached administrator recipients', async ({page}) => {
+test('send form reflects refreshed eligibility and administrator recipients', async ({page}) => {
   const rig = await install(page);
   await page.goto(`/app/book/${rig.id}`);
   await page.getByTestId('book-actions-menu').click();
   await page.getByRole('menuitem', {name:'Send to e-reader', exact:true}).click();
   await expect(page.getByTestId('send-other-ereaders')).toBeVisible();
   rig.state.admin = false;
-  await refreshIdentityWithoutLeavingBook(page);
+  await refreshIdentityOnBookPage(page);
   await expect(page.getByTestId('send-other-ereaders')).toHaveCount(0);
   await expect(page.getByRole('textbox', { name: /^Recipient\(s\)(?:\s|$)/ })).toBeVisible();
   rig.state.download = false;
-  await refreshIdentityWithoutLeavingBook(page);
+  await refreshIdentityOnBookPage(page);
   await expect(page.getByRole('textbox', { name: /^Recipient\(s\)(?:\s|$)/ })).toHaveCount(0);
   rig.state.download = true;
-  await refreshIdentityWithoutLeavingBook(page);
+  await refreshIdentityOnBookPage(page);
   const action = page.getByTestId('book-actions').getByRole('button', {name:'Send to e-reader', exact:true});
   await expect(action).toHaveAttribute('aria-expanded','false');
   await expect(page.getByRole('textbox', { name: /^Recipient\(s\)(?:\s|$)/ })).toHaveCount(0);

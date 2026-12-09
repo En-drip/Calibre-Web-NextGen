@@ -8,6 +8,8 @@ import { useIntersectionObserver } from '../lib/useIntersectionObserver';
 import { BookCard } from '../components/BookCard';
 import { BookCover } from '../components/BookCover';
 import { BookListExport } from '../components/BookListExport';
+import { LibraryGroupingToggle } from '../components/LibraryGroupingToggle';
+import { SeriesGroupedBooks } from '../components/SeriesGroupedBooks';
 import { BulkBar } from '../components/BulkBar';
 import { Spinner, SpinnerCentered } from '../components/Spinner';
 import { EmptyState } from '../components/EmptyState';
@@ -23,6 +25,7 @@ import { saveCatalog, loadCatalog, useCatalogCoverSnapshot } from '../lib/scroll
 import { useLibraryRevision } from '../lib/libraryRevision';
 import { useNamedPreference } from '../lib/useNamedPreference';
 import { usePersistentChoice } from '../lib/usePersistentChoice';
+import { usePersistentBool } from '../lib/usePersistentBool';
 import { useCatalogDensity } from '../lib/catalogDensity';
 import { useCatalogRowsPerLoad } from '../lib/catalogRowsPerLoad';
 import { useCardActionsHidden } from '../lib/useCardActionsHidden';
@@ -266,6 +269,7 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
   // The plain Library tab — the only view whose sort/read-filter is persisted (#640),
   // and therefore the only one that opens on Recent (bookSortOptions).
   const isPlainLibrary = !filtered && !isView && tagPath === undefined;
+  const isMyLibrary = isPlainLibrary && me?.library_mode === 'personal_library';
   const defaultSort = defaultCatalogSort({ isSeries, isPlainLibrary });
 
   // Scroll/state restoration (#578): identity of THIS catalog instance (library
@@ -468,6 +472,7 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
   const perPage = perPageRef.current;
   const [seriesPresentation, setSeriesPresentation] = usePersistentChoice(
     'cwng:series-presentation-v1', ['grid', 'list'] as const, 'grid');
+  const [groupBySeries, setGroupBySeries] = usePersistentBool('cwng:library-group-by-series-v1', true);
   const settingsRef = useRef<HTMLDivElement>(null);
   const measureGridRef = useRef<() => void>(() => {});
 
@@ -777,6 +782,7 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
   // presentation condition on the list branch below; multi-select turns the grid
   // back on, which is why it belongs here too.
   const usesGrid = !(isSeries && seriesPresentation === 'list' && !selecting);
+  const isGroupedLibrary = isMyLibrary && groupBySeries && !selecting;
   const gridReady = gridMeasured || !usesGrid;
 
   // Both hooks are always called (hook order is fixed); exactly one is enabled.
@@ -1070,6 +1076,30 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
                 [entityKind === 'rating' && me && !me.role.anonymous ? 'personal_rating' : entityKind]: String(entityId),
               } : {}),
             } }} />;
+  const renderCatalogBook = (book: Book, i: number) => (
+    <BookCard
+      key={book.id}
+      book={book}
+      showSeriesIndex={isSeries}
+      style={{
+        animationDelay: i < 24 ? `${i * 35}ms` : '0ms',
+        animation: i < 24 ? undefined : 'none',
+      }}
+      quickEdit={canEdit && !selecting}
+      canRead={!!me?.role?.viewer}
+      hideActions={cardActionsHidden}
+      hideReadingTags={readingTagsHidden}
+      hideShelfTags={shelfBadgesHidden}
+      customColumnDefinitions={visibleCustomColumns}
+      selectable={selecting}
+      selected={selected.has(book.id)}
+      onToggleSelect={toggleSelect}
+      selectionDisabled={selectAllBusy || bulkBusy}
+      onRemove={personalLibrary && isPlainLibrary && !search && !filterActive && !selecting ? removeBook : undefined}
+      removeLabel={t('Remove {title} from my library', { title: book.title })}
+    />
+  );
+
   return (
     <main ref={setCatalogNode} className={`${styles.container} ${selecting && selected.size > 0 ? styles.containerBulkActive : ''}`} data-testid="catalog-page">
       {tagPath !== undefined && <Link href="/tags" className={styles.back}>
@@ -1185,6 +1215,7 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
 
       {/* Toolbar */}
       <div className={styles.toolbar}>
+        {isMyLibrary && <LibraryGroupingToggle grouped={groupBySeries} onChange={setGroupBySeries} />}
         {/* #2475: the library landing keeps Export in View settings; filtered
             views have no gear, so it stays in the toolbar there. */}
         {showExport && hideLibraryControls && bookListExport}
@@ -1469,7 +1500,7 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
           ref={setGridNode}
           data-testid="catalog-grid"
           data-catalog-column-count={columnCount}
-          data-virtualized-grid={usesGrid ? 'true' : undefined}
+          data-virtualized-grid={usesGrid && !isGroupedLibrary ? 'true' : undefined}
           className={`${styles.grid} ${styles[`density_${density}`]}`}
         >
           {isFirstLoad && (
@@ -1477,7 +1508,14 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
               <SpinnerCentered size={36} />
             </div>
           )}
-          {usesGrid && !isFirstLoad && !error && allBooks.length > 0 && (
+          {usesGrid && !isFirstLoad && !error && allBooks.length > 0 && (isGroupedLibrary ? (
+            <SeriesGroupedBooks
+              books={allBooks}
+              groupClassName={styles.seriesGroup}
+              groupBooksClassName={styles.seriesGroupBooks}
+              renderBook={renderCatalogBook}
+            />
+          ) : (
             <VirtualizedGridRows
               items={allBooks}
               columnCount={columnCount}
@@ -1487,32 +1525,9 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
               rowClassName={styles.virtualRow}
               spacerClassName={styles.virtualSpacer}
               layoutKey={[density, cardActionsHidden, selecting, isSeries, canEdit, !!me?.role?.viewer].join('|')}
-              renderItem={(book, i) => (
-                <BookCard
-                  book={book}
-                  showSeriesIndex={isSeries}
-                  style={{
-                    animationDelay: i < 24 ? `${i * 35}ms` : '0ms',
-                    // Appended/window-remounted cards must be immediately usable;
-                    // replaying fadeRise while scrolling would hide them again.
-                    animation: i < 24 ? undefined : 'none',
-                  }}
-                  quickEdit={canEdit && !selecting}
-                  canRead={!!me?.role?.viewer}
-                  hideActions={cardActionsHidden}
-                  hideReadingTags={readingTagsHidden}
-                  hideShelfTags={shelfBadgesHidden}
-                  customColumnDefinitions={visibleCustomColumns}
-                  selectable={selecting}
-                  selected={selected.has(book.id)}
-                  onToggleSelect={toggleSelect}
-                  selectionDisabled={selectAllBusy || bulkBusy}
-                  onRemove={personalLibrary && isPlainLibrary && !search && !filterActive && !selecting ? removeBook : undefined}
-                  removeLabel={t('Remove {title} from my library', { title: book.title })}
-                />
-              )}
+              renderItem={renderCatalogBook}
             />
-          )}
+          ))}
         </div>
       )}
 
