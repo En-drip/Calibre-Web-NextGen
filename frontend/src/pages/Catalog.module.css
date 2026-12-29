@@ -115,6 +115,10 @@
   row-gap: var(--catalog-grid-gap);
   padding: var(--sp-4);
 }
+.seriesGroupBooks > * { contain-intrinsic-size: auto 380px; }
+/* A long series paints only the cards on screen. Not while it opens: the guessed
+   heights of the first rows would be corrected in the middle of the motion. */
+.seriesGroupBooks[data-settled] > * { content-visibility: auto; }
 .virtualRow {
   display: grid;
   grid-column: 1 / -1;

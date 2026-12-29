@@ -1,12 +1,13 @@
-import { Fragment, useMemo, useState, type ReactNode } from 'react';
+import { Fragment, useMemo, useState, type MouseEvent, type ReactNode } from 'react';
 import { ChevronUp, Layers } from 'lucide-react';
 import type { Book, GroupedLibraryEntry } from '../lib/api';
 import { groupBooksBySeries } from '../lib/seriesGroups';
 import { useGroupedSeriesBooks } from '../lib/queries';
 import { formatAuthors } from '../lib/authors';
 import { useT } from '../lib/i18n';
+import { useSeriesDisclosure } from '../lib/useSeriesDisclosure';
 import { BookCover } from './BookCover';
-import { SpinnerCentered } from './Spinner';
+import { Spinner } from './Spinner';
 import styles from './SeriesGroupedBooks.module.css';
 
 interface SeriesSummaryProps {
@@ -15,16 +16,18 @@ interface SeriesSummaryProps {
   count: number;
   coverUrl: string | null | undefined;
   authors: string[];
+  pending?: boolean;
+  onClick: (event: MouseEvent) => void;
 }
 
-function SeriesSummary({ open, name, count, coverUrl, authors }: SeriesSummaryProps) {
+function SeriesSummary({ open, name, count, coverUrl, authors, pending = false, onClick }: SeriesSummaryProps) {
   const t = useT();
   const countLabel = t(count === 1 ? '{count} book' : '{count} books', { count });
   const authorStr = formatAuthors(authors);
 
   if (open) {
     return (
-      <summary>
+      <summary onClick={onClick}>
         <div className={styles.openHeader}>
           <div className={styles.openHeaderLeft}>
             <div className={styles.openThumb}>
@@ -45,12 +48,14 @@ function SeriesSummary({ open, name, count, coverUrl, authors }: SeriesSummaryPr
   }
 
   return (
-    <summary className={styles.cardSummary}>
+    <summary className={styles.cardSummary} onClick={onClick} aria-busy={pending || undefined}>
       <div className={styles.coverStack}>
         <div className={styles.coverFace}>
           <BookCover coverUrl={coverUrl ?? null} title={name} authors={authors} />
           <span className={styles.countBadge}>
-            <Layers size={12} aria-hidden="true" focusable={false} />
+            {pending
+              ? <span className={styles.pending}><Spinner size={12} /></span>
+              : <Layers size={12} aria-hidden="true" focusable={false} />}
             <span>{countLabel}</span>
           </span>
         </div>
@@ -76,14 +81,15 @@ function ClientSeriesGroup({
   groupBooksClassName,
   renderBook,
 }: ClientSeriesGroupProps) {
-  const [open, setOpen] = useState(false);
+  const { ref, open, batch, onClick } = useSeriesDisclosure(true);
   const lead = books[0];
 
   return (
     <details
+      ref={ref}
+      open={open}
       className={styles.seriesDetails}
       data-testid="series-group"
-      onToggle={(event) => setOpen(event.currentTarget.open)}
     >
       <SeriesSummary
         open={open}
@@ -91,10 +97,11 @@ function ClientSeriesGroup({
         count={books.length}
         coverUrl={lead?.cover_url}
         authors={lead?.authors ?? []}
+        onClick={onClick}
       />
       {open && (
-        <div className={groupBooksClassName}>
-          {books.map((book, index) => renderBook(book, index))}
+        <div className={groupBooksClassName} data-settled={batch === Infinity ? '' : undefined}>
+          {books.slice(0, batch).map((book, index) => renderBook(book, index))}
         </div>
       )}
     </details>
@@ -165,24 +172,30 @@ function LazySeriesGroup({
   renderBook,
 }: LazySeriesGroupProps) {
   const t = useT();
-  const [open, setOpen] = useState(false);
+  // Pointing at a series or tabbing to it is enough to fetch its books.
+  const [wanted, setWanted] = useState(false);
   const query = useGroupedSeriesBooks({
     scope,
     seriesId,
     search,
     filter,
     showHidden,
-    enabled: open,
+    enabled: wanted,
   });
+  const { ref, open, pending, batch, onClick } = useSeriesDisclosure(!!query.data || query.isError);
+  const want = () => setWanted(true);
   const count = query.data ? query.data.total : bookCount;
   const resolvedCover = coverUrl ?? query.data?.items[0]?.cover_url ?? null;
   const resolvedAuthors = authors.length > 0 ? authors : (query.data?.items[0]?.authors ?? []);
 
   return (
     <details
+      ref={ref}
+      open={open}
       className={styles.seriesDetails}
       data-testid="series-group"
-      onToggle={(event) => setOpen(event.currentTarget.open)}
+      onPointerEnter={want}
+      onFocus={want}
     >
       <SeriesSummary
         open={open}
@@ -190,17 +203,19 @@ function LazySeriesGroup({
         count={count}
         coverUrl={resolvedCover}
         authors={resolvedAuthors}
+        pending={pending}
+        onClick={(event) => {
+          want();
+          if (!open && query.isError) void query.refetch();
+          onClick(event);
+        }}
       />
       {open && (
-        <div className={groupBooksClassName}>
-          {query.isLoading ? (
-            <div className={styles.loadingBox}>
-              <SpinnerCentered size={24} />
-            </div>
-          ) : query.error ? (
+        <div className={groupBooksClassName} data-settled={batch === Infinity ? '' : undefined}>
+          {query.error ? (
             <p role="alert">{t('Failed to load books.')}</p>
           ) : (
-            (query.data?.items ?? []).map((book, index) => renderBook(book, index))
+            (query.data?.items ?? []).slice(0, batch).map((book, index) => renderBook(book, index))
           )}
         </div>
       )}
