@@ -82,7 +82,7 @@
 {% if breadcrumbs %}
   {% from 'macros/hierarchy.html' import hierarchy_breadcrumbs %}
   <div class="discover">
-  {{ hierarchy_breadcrumbs(breadcrumbs, col_id) }}
+  {{ hierarchy_breadcrumbs(breadcrumbs, col_id, cc_hierarchy|default(false)) }}
   </div>
 {% endif %}
 {% if subcategories %}
@@ -90,7 +90,15 @@
     <h3>{{_('Subcategories')}}</h3>
     <ul class="hierarchy-sublist list-unstyled">
     {% for sub in subcategories %}
-      <li><a href="{{ url_for('web.cc_category_list', column_id=col_id, category_path=sub.path) }}">{{ sub.name }} <span class="badge badge-sm">{{ sub.total_count }}</span></a></li>
+      {% set route_path = sub.path|classic_hierarchy_route_path %}
+      <li>
+        {% if route_path is not none %}
+          <a href="{{ url_for('web.cc_category_list', column_id=col_id, category_path=route_path) }}">{{ sub.name }}</a>
+        {% else %}
+          <span>{{ sub.name }}</span>
+        {% endif %}
+        <span class="badge badge-sm">{{ sub.total_count }}</span>
+      </li>
     {% endfor %}
     </ul>
   </div>
@@ -109,7 +117,7 @@
 {% endif %}
 {% if current_user.show_detail_random() and page != "discover" %}
 <div class="discover random-books">
-  <h2 class="random-books">{{_('Discover (Random Books)')}}</h2>
+  <h2 class="random-books">{{_('Discover')}}</h2>
   {% if page == 'root' and discover_source_state is defined and current_user.is_authenticated and not current_user.is_anonymous %}
     {{ discover_source_picker(discover_source_state) }}
     {% if not discover_source_state.available %}<p role="status">{{ _('This Discover source is unavailable. Choose another source.') }}</p>{% endif %}
@@ -132,9 +140,9 @@
       </div>
       <div class="meta">
         <a href="{{ url_for('web.show_book', book_id=entry.Books.id) }}" {% if simple==false %}data-toggle="modal" data-target="#bookDetailsModal" data-remote="false"{% endif %}>
-          <p title="{{entry.Books.title}}" class="title">{{entry.Books.title|shortentitle}}</p>
+          <p title="{{entry.Books.title}}" class="title" dir="auto">{{entry.Books.title|shortentitle}}</p>
         </a>
-        <p class="author">
+        <p class="author" dir="auto">
           {% for author in entry.Books.authors %}
             {% if loop.index > g.config_authors_max and g.config_authors_max != 0 %}
               {% if not loop.first %}
@@ -153,7 +161,7 @@
           {% endfor %}
         </p>
         {% if entry.Books.series.__len__() > 0 %}
-        <p class="series">
+        <p class="series" dir="auto">
           <a href="{{url_for('web.books_list', data='series', sort_param='stored', book_id=entry.Books.series[0].id )}}">
             {{entry.Books.series[0].name}}
           </a>
@@ -271,7 +279,7 @@
     {% for entry in entries %}
     <div class="col-sm-3 col-lg-2 col-xs-6 book session" id="books">
       <div class="cover">
-          {% set in_my_library = not global_library or entry.Books.id in global_member_ids %}
+          {% set in_my_library = (not global_library or entry.Books.id in global_member_ids) and entry.Books.id not in books_to_add|default(()) %}
           {% if in_my_library %}<a href="{{ url_for('web.show_book', book_id=entry.Books.id) }}"
              {% if simple==false %}data-toggle="modal" data-target="#bookDetailsModal" data-remote="false"{% endif %}
              data-book-id="{{ entry.Books.id }}"
@@ -287,9 +295,9 @@
       </div>
       <div class="meta">
         {% if in_my_library %}<a href="{{ url_for('web.show_book', book_id=entry.Books.id) }}" {% if simple==false %}data-toggle="modal" data-target="#bookDetailsModal" data-remote="false"{% endif %}>{% else %}<span>{% endif %}
-          <p title="{{ entry.Books.title }}" class="title">{{entry.Books.title|shortentitle}}</p>
+          <p title="{{ entry.Books.title }}" class="title" dir="auto">{{entry.Books.title|shortentitle}}</p>
         {% if in_my_library %}</a>{% else %}</span>{% endif %}
-        <p class="author">
+        <p class="author" dir="auto">
           {% for author in entry.Books.authors %}
             {% if loop.index > g.config_authors_max and g.config_authors_max != 0 %}
               {% if not loop.first %}
@@ -310,11 +318,11 @@
             <span class="glyphicon glyphicon-music"></span>
           {% endif %}
         </p>
-        {% if global_library and not in_my_library %}
+        {% if not in_my_library %}
           <button type="button" class="btn btn-link add-to-my-library" data-book-id="{{ entry.Books.id }}" aria-label="{{ _('Add %(title)s to my library', title=entry.Books.title) }}">{{ _('Add to my library') }}</button>
         {% endif %}
         {% if entry.Books.series.__len__() > 0 %}
-        <p class="series">
+        <p class="series" dir="auto">
         {% if page != "series" %}
           <a href="{{url_for('web.books_list', data='series', sort_param='stored', book_id=entry.Books.series[0].id )}}">
             {{entry.Books.series[0].name}}

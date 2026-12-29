@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, type ReactNode } from 'react';
-import { Router, Route, Switch, useLocation, useSearch } from 'wouter';
+import { Router, Route as WouterRoute, Switch, useLocation, useSearch, type RouteProps } from 'wouter';
+import { Notice } from './lib/a11y/announcer';
 import { RouteA11y } from './lib/a11y/useRouteA11y';
 import { BASE_PREFIX, type AdvancedSearchParams } from './lib/api';
 import { bodyFontStack, displayFontStack } from './lib/fonts';
@@ -13,6 +14,8 @@ import { BrowseList } from './pages/BrowseList';
 import { TagsBrowse, TagGroup } from './pages/TagsBrowse';
 import { NotFound } from './pages/NotFound';
 import { Shelves } from './pages/Shelves';
+import { ConnectedDevice } from './pages/ConnectedDevice';
+import { canUseKindleUsb } from './lib/permissions';
 import { ShelfEditor } from './pages/ShelfEditor';
 import { MagicShelves } from './pages/MagicShelves';
 import { Shelf } from './pages/Shelf';
@@ -26,7 +29,19 @@ import { Upload } from './pages/Upload';
 import { Admin } from './pages/Admin';
 import { AdminDevices } from './pages/AdminDevices';
 import { AdminAcquisition } from './pages/AdminAcquisition';
+import { AdminServer } from './pages/AdminServer';
+import { AdminAutomation } from './pages/AdminAutomation';
+import { AdminLibrary } from './pages/AdminLibrary';
+import { AdminLibraryLocation } from './pages/AdminLibraryLocation';
+import { AdminUser } from './pages/AdminUser';
+import { AdminLogs } from './pages/AdminLogs';
+import { AdminHardcover } from './pages/AdminHardcover';
+import { AdminStatistics } from './pages/AdminStatistics';
+import { AdminTools } from './pages/AdminTools';
+import { AdminWrite } from './pages/AdminWrite';
 import { AdminValueMaps } from './pages/AdminValueMaps';
+import { LibraryRule } from './pages/LibraryRule';
+import { ManagedLibrary } from './pages/ManagedLibrary';
 import { FindBooks } from './pages/FindBooks';
 import { About } from './pages/About';
 import { Tasks } from './pages/Tasks';
@@ -38,12 +53,17 @@ import { WhatsNew } from './pages/WhatsNew';
 import { MagicShelf } from './pages/MagicShelf';
 import { MagicShelfView } from './pages/MagicShelfView';
 import { GlobalLibrary } from './pages/GlobalLibrary';
+import { ImportHighlights } from './pages/ImportHighlights';
+import { KeptBooks } from './pages/KeptBooks';
+import { ReadingYear } from './pages/ReadingYear';
+import { YearCard } from './components/YearCard';
+import { OfflineGate, useKeptBooksUpkeep } from './components/OfflineGate';
 import { AppShell } from './components/AppShell';
 import { RoutedErrorBoundary } from './components/ErrorBoundary';
 import { SpinnerCentered } from './components/Spinner';
 import { I18nProvider } from './lib/i18n';
 import { usePostAuthRedirect } from './lib/authRedirect';
-import { AUTH_ROUTES, SPA_ROUTES } from './lib/routes';
+import { AUTH_ROUTES, SPA_ROUTES, type AppRoutePattern } from './lib/routes';
 import { recordOrigin } from './lib/backLink';
 
 // The reader pulls in epub.js (large) — load it only when a book is opened so it
@@ -51,6 +71,10 @@ import { recordOrigin } from './lib/backLink';
 const Reader = lazy(() => import('./pages/Reader').then((m) => ({ default: m.Reader })));
 // Native multi-format reader (PDF/audio/text) — also lazy, full-screen.
 const NativeReader = lazy(() => import('./pages/NativeReader').then((m) => ({ default: m.NativeReader })));
+
+// A page's path has to come from the route table: page-layout.spec.ts walks that
+// table to check that every page sits in the shared layout (#1415).
+const Route = WouterRoute as <P extends AppRoutePattern>(props: RouteProps<undefined, P>) => ReactNode;
 
 // The SPA is mounted at <prefix>/app — where <prefix> is the reverse-proxy mount
 // path (empty at the domain root). wouter needs the full base so client-side
@@ -103,7 +127,7 @@ function LibraryLanding({
   if (hasPostAuthDestination) {
     return isGuest ? <Login /> : <AuthenticatedAuthLanding />;
   }
-  return <Library defaultFilter={defaultFilter} />;
+  return <>{!isGuest && <YearCard />}<Library defaultFilter={defaultFilter} /></>;
 }
 
 export function App() {
@@ -112,6 +136,7 @@ export function App() {
   // Anonymous browsing (#1023): /me answers with the Guest identity rather than
   // 401ing, so `me != null` means "we know who you are", not "you signed in".
   const isGuest = !!me?.role?.anonymous;
+  useKeptBooksUpkeep(me);
 
   // #701 — apply the user's UI font presets by overriding the design tokens
   // (--font-body / --font-display) on the document root. The stored value is a
@@ -173,6 +198,7 @@ export function App() {
     <I18nProvider locale={me.locale}>
     <Router base={ROUTER_BASE}>
       <RouteA11y instanceName={me.instance_name} />
+      <Notice />
       <OriginTracker />
       <RouteBoundary>
       <Switch>
@@ -204,6 +230,7 @@ export function App() {
 
         {/* Everything else lives inside the shell. */}
         <Route>
+          <OfflineGate>
           <AppShell userName={me.name} instanceName={me.instance_name} onLogout={() => logout.mutate()}>
             <Switch>
           {/* #1023: with anonymous browsing on, `me` is populated for a visitor
@@ -212,9 +239,11 @@ export function App() {
               with no way to sign in through the SPA at all. */}
           <Route path={AUTH_ROUTES.login}>{() => isGuest ? <Login /> : <AuthenticatedAuthLanding />}</Route>
           <Route path={AUTH_ROUTES.magicLink}>{() => isGuest ? <MagicLink /> : <AuthenticatedAuthLanding />}</Route>
-          <Route path={SPA_ROUTES.editBook}>{(p) => <EditBook id={p.id} />}</Route>
+          <Route path={SPA_ROUTES.editBook}>{(p) => <EditBook key={p.id} id={p.id} />}</Route>
           <Route path={SPA_ROUTES.coverPicker}>{(p) => <CoverPicker id={p.id} />}</Route>
           <Route path={SPA_ROUTES.annotations}>{(p) => <Annotations id={p.id} />}</Route>
+          <Route path={SPA_ROUTES.readingYear}>{() => <ReadingYear />}</Route>
+          <Route path={SPA_ROUTES.importHighlights}>{() => <ImportHighlights />}</Route>
           <Route path={SPA_ROUTES.book} component={BookDetail} />
 
           {/* Browse: entity lists + per-entity filtered catalog */}
@@ -263,6 +292,9 @@ export function App() {
           {/* Shelves */}
           <Route path={SPA_ROUTES.shelfNew}>{() => <ShelfEditor />}</Route>
           <Route path={SPA_ROUTES.shelfEdit}>{(p) => <ShelfEditor key={p.id} id={p.id} />}</Route>
+          <Route path={SPA_ROUTES.connectedDevice}>
+            {(p) => canUseKindleUsb(me) ? <ConnectedDevice key={p.id} id={p.id} /> : <NotFound />}
+          </Route>
           <Route path={SPA_ROUTES.shelves}>{() => <Shelves />}</Route>
           <Route path={SPA_ROUTES.shelf}>{(p) => <Shelf id={p.id} />}</Route>
 
@@ -281,6 +313,7 @@ export function App() {
           <Route path={SPA_ROUTES.account}>{() => <Account />}</Route>
           <Route path={SPA_ROUTES.deviceDetail}>{(p) => <DeviceDetail publicId={p.id} />}</Route>
           <Route path={SPA_ROUTES.devices}>{() => <Devices />}</Route>
+          <Route path={SPA_ROUTES.keptBooks}>{() => <KeptBooks />}</Route>
 
           {/* Upload */}
           <Route path={SPA_ROUTES.upload}>{() => <Upload />}</Route>
@@ -289,11 +322,48 @@ export function App() {
           <Route path={SPA_ROUTES.adminDevices}>
             {() => me.role?.admin ? <AdminDevices /> : <NotFound />}
           </Route>
+          <Route path={SPA_ROUTES.adminServer}>
+            {() => me.role?.admin ? <AdminServer /> : <NotFound />}
+          </Route>
+          <Route path={SPA_ROUTES.adminAutomation}>
+            {() => me.role?.admin ? <AdminAutomation /> : <NotFound />}
+          </Route>
+          <Route path={SPA_ROUTES.adminLibrary}>
+            {() => me.role?.admin ? <AdminLibrary /> : <NotFound />}
+          </Route>
           <Route path={SPA_ROUTES.adminAcquisition}>
             {() => me.role?.admin ? <AdminAcquisition /> : <NotFound />}
           </Route>
           <Route path={SPA_ROUTES.adminValueMaps}>
             {() => me.role?.admin ? <AdminValueMaps /> : <NotFound />}
+          </Route>
+          <Route path={SPA_ROUTES.libraryRule}>{() => <LibraryRule />}</Route>
+          <Route path={SPA_ROUTES.adminUserLibraryRule}>
+            {({ id }) => me.role?.admin ? <LibraryRule key={id} userId={Number(id)} /> : <NotFound />}
+          </Route>
+          <Route path={SPA_ROUTES.adminUserLibrary}>
+            {({ id }) => me.role?.admin ? <ManagedLibrary key={id} userId={Number(id)} /> : <NotFound />}
+          </Route>
+          <Route path={SPA_ROUTES.adminLogs}>
+            {() => me.role?.admin ? <AdminLogs /> : <NotFound />}
+          </Route>
+          <Route path={SPA_ROUTES.adminLibraryLocation}>
+            {() => me.role?.admin ? <AdminLibraryLocation /> : <NotFound />}
+          </Route>
+          <Route path={SPA_ROUTES.adminStatistics}>
+            {() => me.role?.admin ? <AdminStatistics /> : <NotFound />}
+          </Route>
+          <Route path={SPA_ROUTES.adminTools}>
+            {() => me.role?.admin ? <AdminTools /> : <NotFound />}
+          </Route>
+          <Route path={SPA_ROUTES.adminHardcover}>
+            {() => me.role?.admin ? <AdminHardcover /> : <NotFound />}
+          </Route>
+          <Route path={SPA_ROUTES.adminWrite}>
+            {() => me.role?.admin ? <AdminWrite /> : <NotFound />}
+          </Route>
+          <Route path={SPA_ROUTES.adminUser}>
+            {({ id }) => me.role?.admin ? <AdminUser key={id} userId={Number(id)} /> : <NotFound />}
           </Route>
           <Route path={SPA_ROUTES.admin}>{() => <Admin />}</Route>
 
@@ -325,6 +395,7 @@ export function App() {
           <Route>{() => <NotFound />}</Route>
             </Switch>
           </AppShell>
+          </OfflineGate>
         </Route>
       </Switch>
       </RouteBoundary>

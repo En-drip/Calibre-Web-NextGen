@@ -53,12 +53,13 @@ from .helper import get_download_link
 from .services import SyncToken as SyncToken, hardcover
 from .services import cover_preview, ereader_scope, parallel, user_cover
 from .services import device_reading_position as device_positions
-from .services import kobo_removal, device_book_scope
-from .services import kobo_place_gate
+from .services import kobo_removal, device_book_scope, kobo_shared_highlights
+from .services import kobo_first_offer, kobo_place_gate
 from .services import hardcover_progress
 from .fs import FileSystem
 from .web import download_required
 from .kobo_auth import requires_kobo_auth, get_auth_token
+from .reverseproxy import remove_proxy_headers
 from .personal_ratings import may_rate, set_personal_rating
 from .sort_orders import viewer_id
 
@@ -470,7 +471,8 @@ def _adapt_replayed_reading_states(body, device_id):
                     else:
                         payload.pop("ReadingState", None)
                 else:
-                    adapted = kobo_place_gate.delivery_bookmark(book, mark, current, device_id)
+                    adapted = kobo_place_gate.delivery_bookmark(
+                        book, mark, current, device_id, first_offer=key == "NewEntitlement")
                     if adapted != cached:
                         if adapted is None:
                             state.pop("CurrentBookmark", None)
@@ -586,6 +588,11 @@ def _acknowledge_pending_page(
             live_fingerprints,
             live_change_bases,
             payload_schema_version,
+            new_after_cursor_book_ids={
+                int(book_id) for book_id, values in live_rows.items()
+                if values.get("new_after_cursor")
+            },
+            pending_page_created_at=page.created_at,
         )
         kobo_sync_status.add_synced_books_batch(
             confirmation.get("synced_books", []),
@@ -660,16 +667,23 @@ def _acknowledge_pending_page(
             for book_id in removed_book_ids:
                 kobo_removal.record_removal_ack(requesting_device_id, book_id)
 
-        nudged_ids = [
-            int(position_id)
-            for position_id in confirmation.get("share_place_nudge_positions", [])
-        ]
+        nudges = ub.session.query(ub.KoboSharePlaceNudge).filter_by(
+            device_id=int(requesting_device_id),
+        )
+        nudged_ids = []
+        for emitted in confirmation.get("share_place_nudge_positions", []):
+            if isinstance(emitted, dict):
+                # Preview builds reused IDs and recorded the clock on the page.
+                nudges.filter(
+                    ub.KoboSharePlaceNudge.id == int(emitted["id"]),
+                    ub.KoboSharePlaceNudge.armed_at <= datetime.fromisoformat(emitted["armed_at"]),
+                ).delete(synchronize_session=False)
+            else:
+                nudged_ids.append(int(emitted))
         if nudged_ids:
-            # Emitted once; the acknowledged page delivered it. No echo.
-            ub.session.query(ub.KoboSharePlaceNudge).filter(
-                ub.KoboSharePlaceNudge.id.in_(nudged_ids),
-                ub.KoboSharePlaceNudge.device_id == int(requesting_device_id),
-            ).delete(synchronize_session=False)
+            nudges.filter(ub.KoboSharePlaceNudge.id.in_(nudged_ids)).delete(
+                synchronize_session=False,
+            )
 
         for emitted in confirmation.get("rehydrate_positions", []):
             position = ub.session.query(ub.DeviceReadingPosition).filter_by(
@@ -1837,6 +1851,7 @@ def _store_cookie_header(cookie_header):
 def make_request_to_kobo_store(sync_token=None, log_content=True):
     outgoing_headers = Headers(request.headers)
     outgoing_headers.remove("Host")
+    remove_proxy_headers(outgoing_headers, config)
     cookie_header = _store_cookie_header(outgoing_headers.get("Cookie", ""))
     outgoing_headers.remove("Cookie")
     if cookie_header:
@@ -2099,10 +2114,27 @@ def HandleSyncRequest():
     pending_page = kobo_sync_status.get_pending_sync_page(
         requesting_device_id,
     )
+    if (pending_page is None
+            or pending_page.incoming_token_hash != _sync_token_hash(raw_sync_token)):
+        # Not a retry of a page that is already built. This takes seconds and
+        # saves in app.db, so it must come before the acknowledgment below
+        # locks app.db for the rest of this request.
+        kobo_first_offer.prepare_places(current_user.id, requesting_device_id)
     acknowledged_pending_page = False
     acknowledged_rehydrate_book_ids = []
+    # A first sync can span several sessions, each with the cursor the last one
+    # advanced. Books on its later pages look "created after the cursor" yet
+    # may already be on the Kobo, so the chain stays marked until a response
+    # exhausts the candidates (#3035).
+    inherited_reset_chain = False
     if (pending_page is not None
             and raw_sync_token == pending_page.outgoing_token):
+        try:
+            inherited_reset_chain = bool(json.loads(
+                pending_page.confirmation_json or "{}",
+            ).get("reset_chain_open"))
+        except (TypeError, ValueError, AttributeError):
+            inherited_reset_chain = True  # unreadable: assume it was open
         # TTL is a garbage-collection bound, not a validity window for direct
         # token evidence. A Kobo may accept its final page and then stay idle
         # beyond the TTL, so promote that returned-token acknowledgment before
@@ -2234,8 +2266,20 @@ def HandleSyncRequest():
     if not current_app.wsgi_app.is_proxied:
         log.debug('Kobo: Received unproxied request, changed request port to external server port')
 
+    # The Kobo keeps its token when it is signed in to another account or gets a
+    # forced full sync, so the token's collection cursor can be newer than
+    # shelves this Kobo never got (#3265). A Kobo that has confirmed no book
+    # on this account is in one of those two states.
+    resend_collections = (
+        requesting_device_id is not None
+        and ub.session.query(ub.KoboDeviceBookEntitlement.device_id).filter_by(
+            device_id=requesting_device_id,
+        ).first() is None
+    )
+
     # if no books synced don't respect sync_token
     if not ub.session.query(ub.KoboSyncedBooks).filter(ub.KoboSyncedBooks.user_id == current_user.id).count():
+        resend_collections = True
         # A cleared legacy marker is the account-level reset signal. Re-arm
         # only this requesting device's existing position rows; another Kobo's
         # journal must not gain response work because this device lost state.
@@ -2261,6 +2305,14 @@ def HandleSyncRequest():
         sync_token.books_last_modified
     )  # needed for sync selected shelfs only
     new_books_last_created = sync_token.books_last_created  # needed to distinguish between new and changed entitlement
+    # The newest book this Kobo knew of when it made this request. A book created
+    # after it, from a Kobo whose cursor was not reset, cannot have reached the
+    # Kobo before (#3035).
+    request_books_last_created = sync_token.book_creation_cursor
+    sync_chain_from_reset = (
+        inherited_reset_chain or request_books_last_created is None
+    )
+    new_after_cursor_book_ids = set()
     new_reading_state_last_modified = sync_token.reading_state_last_modified
 
     # Preserve the incoming archive field as the outgoing floor so an empty
@@ -2286,6 +2338,7 @@ def HandleSyncRequest():
             response_mode="library_refresh_failed",
             capture_session=capture_session,
         )
+    user_library.add_new_books()
 
     # Capture pre-upgrade ownership before the bridge seals this device.
     # A marker-only legacy device keeps exactly the old departure predicate
@@ -2717,6 +2770,12 @@ def HandleSyncRequest():
         book_snapshot_ids, sync_token.reading_state_last_modified,
     )
 
+    # Read marks from before the Kobo rows existed have nothing to send, so a
+    # Kobo that is set up again would show those books as unread (#1606).
+    add_missing_reading_states_for_kobo(
+        book_snapshot_ids, sync_token.reading_state_last_modified,
+    )
+
     reading_state_book_ids_emitted = []
     # Share my place: a Kobo whose box is off is sent no shared reading
     # state from any emission site below, while its reading-state frontier
@@ -2855,6 +2914,12 @@ def HandleSyncRequest():
                 edit.book_id: edit for edit in calibre_db.session.query(db.BookMetadataEdit)
                 .filter(db.BookMetadataEdit.book_id.in_(prior_entitlement_fingerprints))
             }
+        first_offer_ids = {
+            book.Books.id for book in candidate_page
+            if requesting_device_id and sync_place_mode == kobo_place_gate.CHECKED
+            and not book.is_archived
+            and book.Books.id not in prior_entitlement_fingerprints
+        }
         for book in candidate_page:
             candidate_emitted_work = False
             kobo_reading_state = book.KoboReadingState  # None when no record exists yet
@@ -2913,7 +2978,8 @@ def HandleSyncRequest():
             elif (kobo_reading_state is not None
                     and kobo_reading_state.id in reading_state_page_ids):
                 reading_state = get_kobo_reading_state_response(
-                    book.Books, kobo_reading_state)
+                    book.Books, kobo_reading_state,
+                    first_offer=book.Books.id in first_offer_ids)
                 new_reading_state_last_modified = max(
                     new_reading_state_last_modified,
                     books_cursor_datetime(kobo_reading_state.last_modified),
@@ -2927,6 +2993,16 @@ def HandleSyncRequest():
                     candidate_emitted_work = True
                 else:
                     entitlement["ReadingState"] = reading_state
+            elif (book.Books.id in first_offer_ids and kobo_reading_state is not None
+                    and _first_offer_needs_state(kobo_reading_state)
+                    and not _withhold_shared_state(book.Books.id)):
+                # The state is older than this Kobo's state cursor (or past
+                # this page), so no later sync need bring it, and the book
+                # opens where its offer says. The cursor does not move: this
+                # row is outside the frontier.
+                entitlement["ReadingState"] = get_kobo_reading_state_response(
+                    book.Books, kobo_reading_state, first_offer=True)
+                reading_state_book_ids_emitted.append(book.Books.id)
 
             ts_created = get_kobo_created_ts(book)
 
@@ -2956,6 +3032,16 @@ def HandleSyncRequest():
                         )
                 if book.Books.id not in prior_entitlement_fingerprints:
                     sync_results.append({"NewEntitlement": entitlement})
+                    # The book's own creation time: ``ts_created`` also moves
+                    # when an old book is put on a shelf, and the Kobo may
+                    # have held that one before.
+                    book_created = book.Books.timestamp
+                    if (requesting_device_id and book_created is not None
+                            and request_books_last_created is not None
+                            and not sync_chain_from_reset
+                            and book_created.replace(tzinfo=None)
+                            > request_books_last_created):
+                        new_after_cursor_book_ids.add(book.Books.id)
                 elif metadata_only:
                     metadata = entitlement["BookMetadata"]
                     metadata["ContributorRoles"] = [
@@ -3373,7 +3459,8 @@ def HandleSyncRequest():
                     capture_session=capture_session,
                 )
 
-    sync_shelves(sync_token, sync_results, only_kobo_shelves)
+    sync_shelves(sync_token, sync_results, only_kobo_shelves,
+                 resend_all=resend_collections)
 
     # Always emit DeletedTags for magic shelves that should NOT be on
     # the device — covers two distinct cases:
@@ -3670,10 +3757,14 @@ def HandleSyncRequest():
                     "change_basis": entitlement_change_basis_updates.get(
                         book_id,
                     ),
+                    "new_after_cursor": book_id in new_after_cursor_book_ids,
                 }
                 for book_id, fingerprint
                 in entitlement_fingerprint_updates.items()
             },
+            "reset_chain_open": bool(
+                sync_chain_from_reset and not book_selection_exhausted
+            ),
             "synced_books": delivered_book_identities,
             "rehydrate_book_ids": sorted(rehydrate_book_ids),
             "deleted_entitlements": {
@@ -3905,6 +3996,11 @@ def generate_sync_response(sync_token, sync_results):
             store_response = make_request_to_kobo_store(sync_token)
 
             store_sync_results = store_response.json()
+            if not isinstance(store_sync_results, list):
+                # A refusal is an object. Added to the list, its keys would be
+                # sent to the Kobo as if they were books.
+                raise ValueError("the store answered %s %s" % (
+                    store_response.status_code, _store_error_code(store_response)))
             sync_results += store_sync_results
             sync_token.merge_from_store_response(store_response)
             for header_name in (
@@ -4595,8 +4691,12 @@ def HandleTagRemoveItem(tag_id):
 
 # Add new, changed, or deleted shelves to the sync_results.
 # Note: Public shelves that aren't owned by the user aren't supported.
-def sync_shelves(sync_token, sync_results, only_kobo_shelves=False):
-    """Stage shelf response effects for HandleSyncRequest's checked commit."""
+def sync_shelves(sync_token, sync_results, only_kobo_shelves=False, resend_all=False):
+    """Stage shelf response effects for HandleSyncRequest's checked commit.
+
+    ``resend_all`` sends shelves the cursor would skip. They still go out as
+    ChangedTag, which a Kobo accepts whether or not it has the collection.
+    """
     new_tags_last_modified = sync_token.tags_last_modified
     # transmit all archived shelfs independent of last sync (why should this matter?)
     for shelf in ub.session.query(ub.ShelfArchive).filter(ub.ShelfArchive.user_id == current_user.id):
@@ -4628,9 +4728,13 @@ def sync_shelves(sync_token, sync_results, only_kobo_shelves=False):
             })
         extra_filters.append(ub.Shelf.kobo_sync)
 
+    if not resend_all:
+        extra_filters.append(or_(
+            func.datetime(ub.Shelf.last_modified) > sync_token.tags_last_modified,
+            func.datetime(ub.BookShelf.date_added) > sync_token.tags_last_modified,
+        ))
+
     shelflist = ub.session.query(ub.Shelf).outerjoin(ub.BookShelf).filter(
-        or_(func.datetime(ub.Shelf.last_modified) > sync_token.tags_last_modified,
-            func.datetime(ub.BookShelf.date_added) > sync_token.tags_last_modified),
         ub.Shelf.user_id == current_user.id,
         *extra_filters
     ).distinct().order_by(func.datetime(ub.Shelf.last_modified).asc())
@@ -4639,7 +4743,12 @@ def sync_shelves(sync_token, sync_results, only_kobo_shelves=False):
         if not shelf_lib.check_shelf_view_permissions(shelf):
             continue
 
-        new_tags_last_modified = max(books_cursor_datetime(shelf.last_modified), new_tags_last_modified)
+        # Both dates the filter above looks at. A book's date can be the later one,
+        # and a cursor behind it would send this shelf again on every sync.
+        new_tags_last_modified = max(
+            new_tags_last_modified, books_cursor_datetime(shelf.last_modified),
+            *(books_cursor_datetime(book.date_added) for book in shelf.books if book.date_added),
+        )
 
         tag = create_kobo_tag(shelf)
         if not tag:
@@ -4713,6 +4822,7 @@ def HandleStateRequest(book_uuid):
         return redirect_or_proxy_request()
 
     device_id = getattr(g, "annotation_origin_device_id", None)
+    kobo_shared_highlights.note_state_request(device_id, book.id, request.method)
     place_mode = kobo_place_gate.kobo_place_mode(current_user.id, device_id)
     if request.method == 'GET' and kobo_removal.own_restore_pending(device_id, book.id):
         position = ub.session.query(ub.DeviceReadingPosition).filter_by(
@@ -5323,6 +5433,61 @@ def get_read_status_for_kobo(ub_book_read):
     return enum_to_string_map[ub_book_read.read_status]
 
 
+def _add_reading_state(book_read):
+    """Give a read mark the rows that carry it to a Kobo, with no place in them."""
+    state = ub.KoboReadingState(user_id=book_read.user_id, book_id=book_read.book_id)
+    state.current_bookmark = ub.KoboBookmark()
+    state.statistics = ub.KoboStatistics()
+    book_read.kobo_reading_state = state
+    return state
+
+
+def _stamp_added_reading_states(states, reading_state_cursor):
+    """Give rows added during this sync clocks that its frontier query will find."""
+    # Populate onupdate/default clocks before the ordered frontier query.
+    ub.session.flush()
+    # SQLite reloads DateTime columns as UTC-naive values, which is also
+    # the sync-token cursor basis.  Newly flushed ORM objects retain the
+    # aware Python defaults until expiration, so normalize this request's
+    # instances before the frontier's max comparisons. Give bulk-created
+    # rows distinct microseconds too: the token is timestamp-only, so
+    # >100 equal clocks would otherwise be skipped after page one.
+    clock = max(
+        books_cursor_datetime(reading_state_cursor),
+        datetime.now(timezone.utc).replace(tzinfo=None),
+    )
+    for offset, state in enumerate(states, start=1):
+        state_clock = clock + timedelta(microseconds=offset)
+        state.last_modified = state_clock
+        state.priority_timestamp = state_clock
+    ub.session.flush()
+
+
+def add_missing_reading_states_for_kobo(book_ids, reading_state_cursor):
+    """Let read and reading marks that predate the Kobo rows reach a Kobo.
+
+    Only the books this sync offers are looked at. With a Calibre read column
+    that column decides, and ``reconcile_custom_read_column_for_kobo`` does this.
+    """
+    if getattr(config, "config_read_column", 0) or not book_ids:
+        return 0
+    marks = {}
+    for start in range(0, len(book_ids), 500):
+        marks.update((row.book_id, row) for row in ub.session.query(ub.ReadBook).filter(
+            ub.ReadBook.user_id == int(current_user.id),
+            ub.ReadBook.book_id.in_(book_ids[start:start + 500]),
+            ub.ReadBook.read_status.in_(
+                (ub.ReadBook.STATUS_FINISHED, ub.ReadBook.STATUS_IN_PROGRESS)),
+            ~ub.ReadBook.kobo_reading_state.has(),
+        ))
+    # In the order the books go out, so a page of states matches its books.
+    states = [_add_reading_state(marks[book_id]) for book_id in book_ids if book_id in marks]
+    if states:
+        _stamp_added_reading_states(states, reading_state_cursor)
+        log.debug("Kobo Sync: added %d missing reading states", len(states))
+    return len(states)
+
+
 def reconcile_custom_read_column_for_kobo(book_ids, reading_state_cursor):
     """Mirror changed Calibre read markers into timestamped Kobo state rows.
 
@@ -5393,33 +5558,12 @@ def reconcile_custom_read_column_for_kobo(book_ids, reading_state_cursor):
             if not needs_state:
                 continue
             if book_read.kobo_reading_state is None:
-                state = ub.KoboReadingState(
-                    user_id=user_id, book_id=book.id,
-                )
-                state.current_bookmark = ub.KoboBookmark()
-                state.statistics = ub.KoboStatistics()
-                book_read.kobo_reading_state = state
+                _add_reading_state(book_read)
             reconciled_states.append(book_read.kobo_reading_state)
             reconciled += 1
 
     if reconciled:
-        # Populate onupdate/default clocks before the ordered frontier query.
-        ub.session.flush()
-        # SQLite reloads DateTime columns as UTC-naive values, which is also
-        # the sync-token cursor basis.  Newly flushed ORM objects retain the
-        # aware Python defaults until expiration, so normalize this request's
-        # instances before the frontier's max comparisons. Give bulk-created
-        # rows distinct microseconds too: the token is timestamp-only, so
-        # >100 equal clocks would otherwise be skipped after page one.
-        clock = max(
-            books_cursor_datetime(reading_state_cursor),
-            datetime.now(timezone.utc).replace(tzinfo=None),
-        )
-        for offset, state in enumerate(reconciled_states, start=1):
-            state_clock = clock + timedelta(microseconds=offset)
-            state.last_modified = state_clock
-            state.priority_timestamp = state_clock
-        ub.session.flush()
+        _stamp_added_reading_states(reconciled_states, reading_state_cursor)
         log.debug(
             "Kobo Sync: reconciled %d configured read-column states",
             reconciled,
@@ -5595,7 +5739,17 @@ def _create_reading_state_holding_nothing(book_id):
     return kobo_reading_state
 
 
-def get_kobo_reading_state_response(book, kobo_reading_state):
+def _first_offer_needs_state(kobo_reading_state):
+    """Whether a Kobo meeting the book for the first time must be told its
+    state: it has a place to open at, or was already read (#2144)."""
+    bookmark = kobo_reading_state.current_bookmark
+    read = kobo_reading_state.book_read_link
+    return bookmark is not None and bool(
+        bookmark.location_value
+        or (read is not None and read.read_status == ub.ReadBook.STATUS_FINISHED))
+
+
+def get_kobo_reading_state_response(book, kobo_reading_state, *, first_offer=False):
     try:
         from .services.kobo_position_reanchor import reanchor_missing_position
         reanchor_missing_position(
@@ -5608,7 +5762,8 @@ def get_kobo_reading_state_response(book, kobo_reading_state):
     device_id = getattr(g, "annotation_origin_device_id", None) if has_request_context() else None
     if device_id and kobo_place_gate.kobo_place_mode(current_user.id, device_id) == kobo_place_gate.CHECKED:
         bookmark_response = kobo_place_gate.delivery_bookmark(
-            book, kobo_reading_state.current_bookmark, bookmark_response, device_id)
+            book, kobo_reading_state.current_bookmark, bookmark_response, device_id,
+            first_offer=first_offer)
     elif has_request_context() and kobo_place_gate.gates_enforced(current_user.id):
         bookmark_response = kobo_place_gate.native_bookmark_response(
             kobo_reading_state.current_bookmark, bookmark_response)
@@ -5982,7 +6137,8 @@ def _store_error_code(store_response):
 # sync (D#2781 saw that on add-device). With the proxy on these go to the store
 # from here like every store call, and the store's answer is logged (#2797, #2807).
 # A refusal gets the empty answer they get with the proxy off, except
-# ExpiredToken, which is how the Kobo learns to sign in again.
+# ExpiredToken, which is how the Kobo learns to sign in again. The store also
+# refuses with 400 ArgumentException, and a Kobo given that never syncs (#3091).
 @csrf.exempt
 @kobo.route("/v1/user/profile", methods=["GET", "POST"])
 @kobo.route("/v1/products/books/subscriptions", methods=["GET", "POST"])
@@ -6005,7 +6161,7 @@ def HandleStoreCallBeforeSync(dummy=None):
     status = store_response.status_code
     error_code = _store_error_code(store_response)
     log.debug("Kobo Store answered %s %s for %s", status, error_code, store_path)
-    refused = status in (401, 403) or status >= 500
+    refused = status in (400, 401, 403) or status >= 500
     if refused and error_code != "ExpiredToken":
         log.warning("Kobo Store refused %s with %s %s. Answering it empty so the library sync "
                     "can carry on. Store features need this Kobo signed in to a Kobo account.",

@@ -192,6 +192,29 @@ STABLE_INTERVAL=${CWA_INGEST_STABLE_INTERVAL:-0.5}
 MAX_QUEUE_SIZE=${CWA_INGEST_MAX_QUEUE_SIZE:-50}
 SUPPORTED_EXT_REGEX='(epub|mobi|azw3|azw|azw4|pdf|txt|rtf|cbz|cbr|cb7|cbc|fb2|fbz|docx|html|htmlz|lit|lrf|odt|prc|pdb|pml|rb|snb|tcr|txtz|kepub|m4b|m4a|mp4|acsm|lcpl|chm|djvu|kfx|kfx-zip)$'
 TEMP_SUFFIXES='crdownload download part uploading'
+# Extensions the admin added in the settings (#3246), as ",physical,print,".
+EXTRA_INGEST_FORMATS=","
+load_extra_ingest_formats() {
+        local formats
+        # A cwa.db that is busy or from an older version keeps the last known list.
+        if command -v sqlite3 >/dev/null 2>&1; then
+                formats=$(sqlite3 -cmd ".timeout 2000" "$CWA_CONFIG_DIR/cwa.db" "SELECT auto_ingest_extra_formats || CASE WHEN auto_ingest_unpack_archives THEN ',zip,rar,7z' ELSE '' END FROM cwa_settings LIMIT 1;" 2>/dev/null) || return 0
+        else
+                formats=$("$CWA_PYTHON" -c "
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+print(conn.execute('''SELECT auto_ingest_extra_formats || CASE WHEN auto_ingest_unpack_archives THEN ',zip,rar,7z' ELSE '' END FROM cwa_settings LIMIT 1''').fetchone()[0])
+" "$CWA_CONFIG_DIR/cwa.db" 2>/dev/null) || return 0
+        fi
+        EXTRA_INGEST_FORMATS=",$formats,"
+}
+
+has_ingest_extension() {
+        local name="${1##*/}"
+        name="${name,,}"
+        [[ "$name" =~ $SUPPORTED_EXT_REGEX ]] && return 0
+        [[ "$name" == *.* ]] && [[ "$EXTRA_INGEST_FORMATS" == *",${name##*.},"* ]]
+}
 PROCESSING_DIR="${CWA_INGEST_PROCESSING_DIR:-/tmp/cwa_ingest_processing}"
 RECENT_DIR="${CWA_INGEST_RECENT_DIR:-/tmp/cwa_ingest_recent}"
 RECENT_EVENT_TTL="${CWA_INGEST_RECENT_EVENT_TTL:-120}"
@@ -265,6 +288,16 @@ wait_for_stable_file() {
         # source untouched. Production defaults require 2.5 s of unchanged
         # size (six samples, five equal intervals).
         return 1
+}
+
+# Nothing has written to the file, or put it here, for a minute. A backlog found
+# at startup is made of these, and watching each one's size for 2.5 s adds up to
+# hours over thousands of books (#2907).
+is_settled_file() {
+        local file="$1" changed now
+        changed=$(stat -c '%Y %Z' "$file" 2>/dev/null || stat -f '%m %c' "$file" 2>/dev/null) || return 1
+        now=$(date +%s)
+        [ -n "$changed" ] && [ $((now - ${changed% *})) -ge 60 ] && [ $((now - ${changed#* })) -ge 60 ]
 }
 
 append_retry_entry_to_file() {
@@ -540,20 +573,63 @@ has_processing_markers() {
 	find "$PROCESSING_DIR" -type f -name '*.processing' -print -quit 2>/dev/null | grep -q .
 }
 
+# Folders inside the watch folder whose files are ours already: the library and
+# the processed-books backups. Importing those copies a book over and over and
+# deletes the library's own file (#2482). `-ef` compares the folders themselves,
+# because Docker can mount one folder at two unrelated paths. The rules are
+# those of owning_folder() in ingest_owned_folders.py, which the processor uses;
+# this copy spares a large library one processor start per book.
+LIBRARY_FOLDERS=()
+while IFS= read -r library_folder; do
+        [ -n "$library_folder" ] && LIBRARY_FOLDERS+=("$library_folder")
+done < <("$CWA_PYTHON" "$CWA_SCRIPTS/ingest_owned_folders.py" 2>/dev/null)
+OWNED_FOLDER_REPORTED=0
+
+is_library_owned_file() {
+        # A name with a line break in it can arrive in pieces, and a piece has
+        # no folders above it to climb.
+        [[ "$1" == /* ]] || return 1
+        local start="${1%/*}" folder library owner=""
+        folder="${start:-/}"
+        while :; do
+                if [ -n "$PROCESSED_BOOKS_DIR" ] && [ "$folder" -ef "$PROCESSED_BOOKS_DIR" ]; then
+                        owner="$PROCESSED_BOOKS_DIR"
+                        break
+                fi
+                for library in "${LIBRARY_FOLDERS[@]}"; do
+                        if [ "$folder" -ef "$library" ]; then
+                                [ "$folder" = "$start" ] && return 1
+                                owner="$library"
+                                break 2
+                        fi
+                done
+                [ "$folder" -ef "$WATCH_FOLDER" ] && return 1
+                [ "$folder" = "/" ] && return 1
+                folder="${folder%/*}"
+                folder="${folder:-/}"
+        done
+        if [ "$OWNED_FOLDER_REPORTED" = 0 ]; then
+                OWNED_FOLDER_REPORTED=1
+                echo "[cwa-ingest-service] WARN: $owner lies inside the ingest folder ($WATCH_FOLDER). Files in it are not imported. Give the ingest folder a place of its own."
+        fi
+        return 0
+}
+
 is_supported_ingest_file() {
         local filepath="$1"
         local suf
-        local extension_path="${filepath,,}"
         for suf in $TEMP_SUFFIXES; do
                 [[ "$filepath" == *.$suf ]] && return 1
         done
         [[ "$filepath" == *.cwa.json ]] || [[ "$filepath" == *.cwa.failed.json ]] && return 1
-        [[ "$extension_path" =~ $SUPPORTED_EXT_REGEX ]]
+        has_ingest_extension "$filepath" || return 1
+        ! is_library_owned_file "$filepath"
 }
 
 has_pending_ingest_files() {
         local candidate
         [ -d "$WATCH_FOLDER" ] || return 1
+        load_extra_ingest_formats
         while IFS= read -r candidate; do
                 if is_supported_ingest_file "$candidate"; then
                         return 0
@@ -722,6 +798,30 @@ pause_before_pid_publication_for_test() {
         done
 }
 
+# Move a file the processor could not finish in time to the failed folder. The
+# file stays where it is when no copy can be made.
+set_aside_timed_out_file() {
+        local filepath="$1" label="$2" saved_to="" result=retained
+        if [ -d "$FAILED_BOOKS_DIR" ]; then
+                saved_to="$FAILED_BOOKS_DIR/$(date '+%Y%m%d_%H%M%S')_${label}_$(basename "$filepath")"
+                if ! cp "$filepath" "$saved_to" 2>/dev/null; then
+                        rm -f "$saved_to" 2>/dev/null || true
+                        saved_to=""
+                fi
+        fi
+        [ -z "$saved_to" ] || result=timed_out
+        cwa_run_as "$CWA_PYTHON" "$CWA_SCRIPTS/ingest_results.py" "$filepath" "$result" "$saved_to" || true
+        if [ -z "$saved_to" ]; then
+                echo "[cwa-ingest-service] ERROR: no copy could be saved, leaving it in place: $filepath" >&2
+                return 0
+        fi
+        echo "[cwa-ingest-service] Moved $(basename "$filepath") to $saved_to"
+        rm -f "$filepath" 2>/dev/null || true
+        # An upload's sidecar is of no use without its file. Book sources clears
+        # up after its own downloads.
+        [[ "$(basename "$filepath")" == cwng-acquisition-* ]] || rm -f "$filepath.cwa.json" 2>/dev/null || true
+}
+
 process_retry_queue() {
         local retry_scope="${1:-all}" succeeded=0
         if [ "$retry_scope" = "busy-only" ] && [ "${#BUSY_RETRY_PATHS[@]}" -eq 0 ]; then
@@ -770,17 +870,12 @@ process_retry_queue() {
                                                 break
                                         fi
                                 elif [ $retry_exit -eq 124 ]; then
-                                        # Timeout, remove problematic file
-                                        echo "[cwa-ingest-service] TIMEOUT on retry: $queued_file, removing"
-                                        if [ -d "$FAILED_BOOKS_DIR" ]; then
-                                                local timestamp=$(date '+%Y%m%d_%H%M%S')
-                                                local failed_filename="${timestamp}_retry_timeout_$(basename "$queued_file")"
-                                                cp "$queued_file" "$FAILED_BOOKS_DIR/$failed_filename" 2>/dev/null || true
-                                        fi
-                                        rm -f "$queued_file" 2>/dev/null || true
+                                        # Timeout
+                                        echo "[cwa-ingest-service] TIMEOUT on retry: $queued_file"
+                                        set_aside_timed_out_file "$queued_file" retry_timeout
                                         mark_recent_path "$queued_file"
                                 elif [ $retry_exit -eq 0 ]; then
-                                        echo "[cwa-ingest-service] Successfully processed retry: $queued_file"
+                                        echo "[cwa-ingest-service] Finished with retry: $queued_file"
                                         succeeded=1
                                         mark_recent_path "$queued_file"
                                         touch "$INGEST_BATCH_LAST_SUCCESS_FILE" 2>/dev/null || true
@@ -854,6 +949,7 @@ startup_ingest_sweep() {
         # large backlog, is minutes or hours rather than milliseconds.
         [ -d "$WATCH_FOLDER" ] || return 0
         local candidate found=0
+        load_extra_ingest_formats
         # -H dereferences a symlinked WATCH_FOLDER (the default -P would walk
         # the link itself and find nothing, while inotifywait does follow it),
         # without following links inside the tree. -print0 because a newline is
@@ -867,7 +963,7 @@ startup_ingest_sweep() {
                 # file with no temp suffix. If it is still growing, skip it --
                 # the watcher is already live by now, so its close_write will
                 # bring it in complete rather than us importing half a book.
-                wait_for_stable_file "$candidate" || {
+                is_settled_file "$candidate" || wait_for_stable_file "$candidate" || {
                         echo "[cwa-ingest-service] Startup sweep: still being written, leaving to the watcher: $candidate"
                         continue
                 }
@@ -907,10 +1003,13 @@ handle_event() {
                 return 0
         fi
         # extension filter
-        local extension_path="${filepath,,}"
-        if ! [[ "$extension_path" =~ $SUPPORTED_EXT_REGEX ]]; then
-                return 0
+        if ! has_ingest_extension "$filepath"; then
+                # Perhaps the admin added it since the list was last read.
+                load_extra_ingest_formats
+                has_ingest_extension "$filepath" || return 0
         fi
+
+        is_library_owned_file "$filepath" && return 0
 
         # Hardlink ingest support (fork #465 / CWA #1396): a hardlink fires
         # only IN_CREATE -- no IN_CLOSE_WRITE, because link() never opens or
@@ -983,15 +1082,8 @@ handle_event() {
                 echo "[cwa-ingest-service] The processor normally ends conversion earlier to leave time for importing the original."
                 echo "[cwa-ingest-service] Raise 'Ingest Timeout' in CWA Settings to increase the base budget; PDFs above 500 pages receive an automatic extension."
                 echo "safety_timeout:$filename:$(date '+%Y-%m-%d %H:%M:%S')" > "$STATUS_FILE"
-                # Move problematic file to failed backup with timestamp
-                if [ -d "$FAILED_BOOKS_DIR" ]; then
-                        local timestamp=$(date '+%Y%m%d_%H%M%S')
-                        local failed_filename="${timestamp}_safety_timeout_${filename}"
-                        echo "[cwa-ingest-service] Moving $filename to $FAILED_BOOKS_DIR/$failed_filename"
-                        cp "$filepath" "$FAILED_BOOKS_DIR/$failed_filename" 2>/dev/null || true
-                fi
                 record_acquisition_failure "$filepath" "$exit_code"
-                rm -f "$filepath" 2>/dev/null || true
+                set_aside_timed_out_file "$filepath" safety_timeout
                 mark_recent_path "$filepath"
         elif [ $exit_code -eq 2 ]; then
                 echo "[cwa-ingest-service] Processor busy, adding to retry queue: $filepath"
@@ -1010,7 +1102,8 @@ handle_event() {
                 queue_retry_file "$filepath" || \
                         echo "[cwa-ingest-service] ERROR: failed to persist retry entry: $filepath" >&2
         else
-                echo "[cwa-ingest-service] Successfully processed: $filepath"
+                # The importer's own lines say whether the library took it.
+                echo "[cwa-ingest-service] Finished with: $filepath"
                 echo "completed:$filename:$(date '+%Y-%m-%d %H:%M:%S')" > "$STATUS_FILE"
                 mark_recent_path "$filepath"
                 touch "$INGEST_BATCH_LAST_SUCCESS_FILE" 2>/dev/null || true

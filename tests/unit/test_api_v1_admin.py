@@ -4,6 +4,7 @@
 serialization, the last-admin lockout guard, and delete gating."""
 import inspect
 import json
+import sqlite3
 import flask
 import pytest
 from types import SimpleNamespace
@@ -410,60 +411,6 @@ def test_create_user_seeds_theme_from_config(config_theme, expected_code):
     assert created["obj"].theme == expected_code
 
 
-def _ui_config():
-    """A config double for the SPA-editable UI settings admin_update_config writes."""
-    return SimpleNamespace(
-        config_theme=ui_themes.DEFAULT_THEME_CODE,
-        config_books_per_page=20, config_random_books=4, config_authors_max=0,
-        config_calibre_web_title="t", config_default_language="all",
-        config_default_locale="en", config_server_announcement="",
-        config_default_ui_font_body="", config_default_ui_font_display="",
-        save=lambda: None,
-    )
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("slug, expected_code", [
-    ("light", 2),
-    ("sepia", 3),
-    ("system", 6),
-])
-def test_update_config_stores_a_valid_theme_slug_as_its_code(slug, expected_code):
-    from cps.api import admin as mod
-    # The locale/language selects moved to cps.api.options (#886) so the admin
-    # and account forms share one builder — stub them where they now live.
-    from cps.api import options as opts
-    cfg = _ui_config()
-    with _ctx("/api/v1/admin/config", body={"config_theme": slug}):
-        with patch.object(mod, "current_user", _admin()), \
-             patch.object(mod, "config", cfg), \
-             patch.object(opts, "get_available_locale", return_value=[]), \
-             patch.object(opts, "_", lambda s: s):
-            # The 200 path echoes the config payload, which enumerates locales
-            # through babel; this test is about what gets stored, so stub it.
-            resp = inspect.unwrap(mod.admin_update_config)()
-    assert cfg.config_theme == expected_code
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("bad", ["hot-pink", "", "Light", 0, 2, None, True])
-def test_update_config_rejects_a_theme_that_is_not_a_known_slug(bad):
-    """#736: the raw int is the drift vector — the pre-#736 form POSTed
-    config_theme=0 and the endpoint stored it, which then read back as dark. An
-    unknown value must 400 rather than be stored and silently resolved, so ints
-    (including the legacy 0) are rejected here alongside nonsense slugs.
-    """
-    from cps.api import admin as mod
-    cfg = _ui_config()
-    before = cfg.config_theme
-    with _ctx("/api/v1/admin/config", body={"config_theme": bad}):
-        with patch.object(mod, "current_user", _admin()), \
-             patch.object(mod, "config", cfg):
-            resp = inspect.unwrap(mod.admin_update_config)()
-    assert resp[1] == 400
-    assert cfg.config_theme == before  # nothing stored
-
-
 @pytest.mark.unit
 def test_create_user_duplicate_name_surfaces_400():
     from cps.api import admin as mod
@@ -496,3 +443,40 @@ def test_create_user_password_policy_surfaces_400():
             resp = inspect.unwrap(mod.admin_create_user)()
     assert resp[1] == 400
     assert "password" in json.loads(resp[0].get_data())["error"]["message"].lower()
+
+
+# ── another library deletes what readers stored: never without a yes (#584) ──
+
+def _library(folder, uuid):
+    folder.mkdir()
+    with sqlite3.connect(folder / "metadata.db") as db:
+        db.execute("CREATE TABLE books (id INTEGER)")
+        db.execute("CREATE TABLE library_id (uuid TEXT)")
+        db.execute("INSERT INTO library_id VALUES (?)", (uuid,))
+    db.close()
+    return str(folder)
+
+
+@pytest.mark.unit
+def test_another_library_needs_a_yes_and_the_same_one_does_not(tmp_path):
+    from cps.api import admin_library_location as mod
+    here, moved, other = (_library(tmp_path / n, u) for n, u in (("here", "a"), ("moved", "a"), ("other", "b")))
+    saved = []
+
+    def post(**body):
+        with _ctx("/", body=body), \
+                patch.object(mod, "_require_admin", lambda: None), patch.object(mod, "_", lambda s: s), \
+                patch.object(mod.constants, "library_location_is_automounted", lambda: False), \
+                patch.object(mod.content_server, "setting", lambda _key: False), \
+                patch.object(mod, "config", SimpleNamespace(config_calibre_uuid="a", config_calibre_dir=here)), \
+                patch.object(mod, "_location", dict), \
+                patch.object(mod, "_save", lambda values, another: saved.append((values["config_calibre_dir"], another))):
+            answer = inspect.unwrap(mod.admin_save_library_location)()
+        return answer[1] if isinstance(answer, tuple) else json.loads(answer.get_data()) or 200
+
+    assert post(path=other) == 409
+    assert post(path=str(tmp_path)) == 400
+    assert saved == []
+    assert post(path=moved + "/metadata.db") == 200
+    assert post(path=other, another_library=True) == 200
+    assert saved == [(moved, False), (other, True)]

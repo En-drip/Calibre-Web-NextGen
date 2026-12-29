@@ -21,6 +21,7 @@ from .string_helper import strip_whitespaces
 from .usermanagement import login_required_if_no_ano
 from .render_template import render_title_template
 from .pagination import Pagination
+from .services.activity import record_search
 
 
 search = Blueprint('search', __name__)
@@ -35,18 +36,7 @@ def simple_search():
     if term:
         # Track search activity
         if current_user.is_authenticated:
-            try:
-                from cps.cwa_db_loader import load_cwa_db
-                CWA_DB = load_cwa_db().CWA_DB
-                cwa_db = CWA_DB()
-                cwa_db.log_activity(
-                    user_id=int(current_user.id),
-                    user_name=current_user.name,
-                    event_type='SEARCH',
-                    extra_data=term[:100]  # Limit search term length
-                )
-            except Exception as e:
-                log.debug(f"Failed to log search activity: {e}")
+            record_search(current_user, term)
         return redirect(url_for('web.books_list', data="search", sort_param='stored', query=term.strip()))
     else:
         return render_title_template('search.html',
@@ -127,7 +117,7 @@ def adv_search_language(q, include_languages_inputs, exclude_languages_inputs):
         for language in include_languages_inputs:
             q = q.filter(db.Books.languages.any(db.Languages.id == language))
         for language in exclude_languages_inputs:
-            q = q.filter(not_(db.Books.series.any(db.Languages.id == language)))
+            q = q.filter(not_(db.Books.languages.any(db.Languages.id == language)))
     return q
 
 
@@ -299,7 +289,7 @@ def extend_search_term(searchterm,
     return searchterm, pub_start, pub_end
 
 
-def build_adv_search_query(term):
+def build_adv_search_query(term, allow_show_global=False):
     """Build the advanced-search query from a ``term`` dict (the same keys the
     HTML form posts: title, authors, publisher, comments, read_status,
     publishstart/publishend, ratinghigh/ratinglow, include_/exclude_<element>,
@@ -309,13 +299,15 @@ def build_adv_search_query(term):
     and the ``/api/v1/search/advanced`` JSON endpoint. Returns ``(query,
     search_term)`` — an un-ordered, un-paginated SQLAlchemy query over the
     user's visible books and a human-readable list describing the criteria.
+    ``allow_show_global`` widens a personal library to the whole archive; the
+    caller must have checked that the user may browse it.
     Callers apply ordering + pagination + serialization.
     """
     cc = calibre_db.get_cc_columns(config, filter_config_custom_read=True)
     query = calibre_db.generate_linked_query(config.config_read_column, db.Books)
     q = query.outerjoin(db.books_series_link, db.Books.id == db.books_series_link.c.book)\
         .outerjoin(db.Series)\
-        .filter(calibre_db.common_filters(True))
+        .filter(calibre_db.common_filters(True, allow_show_global=allow_show_global))
 
     # parse multi selects to a complete dict
     tags = dict()

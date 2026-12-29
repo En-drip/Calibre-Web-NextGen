@@ -20,6 +20,7 @@ import { useSyncExternalStore } from 'react';
 export interface CatalogSnapshot {
   resetKey: string;      // filter/sort signature the pages were loaded under
   page: number;          // highest page loaded
+  total?: number;        // server count when these pages were accumulated (#2353)
   books: Book[];         // the accumulated grid
   scrollY: number;       // window scroll offset when the user left
   search: string;
@@ -36,6 +37,8 @@ export interface CatalogSnapshot {
    *  grid measures a column fewer or more (#2903). */
   perPage?: number;
   layoutChoice?: string;
+  /** Saved in pages mode: `books` is one page, not everything up to `page` (#1625). */
+  paged?: boolean;
 }
 
 const _cache = new Map<string, CatalogSnapshot>();
@@ -163,6 +166,7 @@ export function applyBookEditToCache(id: number, patch: Partial<Book>): void {
 const SORT_KEY_FIELDS: Record<string, readonly (keyof Book)[]> = {
   abc: ['title'], zyx: ['title'],
   authaz: ['authors'], authza: ['authors'],
+  seriesaz: ['series', 'series_index', 'title'], seriesza: ['series', 'series_index', 'title'],
   seriesasc: ['series', 'series_index'], seriesdesc: ['series', 'series_index'],
 };
 

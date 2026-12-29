@@ -59,6 +59,7 @@ from .usermanagement import user_login_required
 
 from . import app, config, constants, logger, oauth_auto_redirect, ub
 from . import oauth_config
+from .services import sign_ins
 from .oauth_config import effective_default_role as _oauth_effective_default_role
 from .ui_themes import config_theme_code
 from .ui_font_preferences import seed_new_user_ui_font_defaults
@@ -393,6 +394,7 @@ def register_user_from_generic_oauth(token=None):
     )
 
     user = None
+    is_linked = is_linking
     if is_linking:
         if provider_email:
             existing_email_user = (
@@ -408,10 +410,19 @@ def register_user_from_generic_oauth(token=None):
                 return redirect(url_for('web.profile'))
         user = current_user
     else:
-        user = (
-            ub.session.query(ub.User)
-            .filter(ub.User.name == provider_username)
+        # The account this identity signed in to before. Names and email
+        # addresses can change or be reused; the stored link does not.
+        linked = ub.session.query(ub.OAuth).filter_by(
+            provider=str(generic['id']),
+            provider_user_id=provider_user_id,
         ).first()
+        user = linked.user if linked else None
+        is_linked = user is not None
+        if not user:
+            user = (
+                ub.session.query(ub.User)
+                .filter(ub.User.name == provider_username)
+            ).first()
         if not user and provider_email:
             user = (
                 ub.session.query(ub.User)
@@ -440,6 +451,23 @@ def register_user_from_generic_oauth(token=None):
 
     admin_group = generic.get('oauth_admin_group', 'admin')
     should_be_admin = bool(admin_group and _oauth_claim_contains_any(user_groups, [admin_group]))
+
+    made_admin = should_be_admin and config.config_enable_oauth_group_admin_management
+    if user and not is_linked and bool(made_admin) != bool(user.role_admin()):
+        # Only the name or email matches, and people can often choose those at the
+        # provider. Linking would hand over an administrator's account, or make
+        # this account one, so its owner has to link it from their profile first.
+        log.warning(
+            "OAuth login rejected for '%s': account '%s' has the same name or email but is "
+            "not linked, and one of the two is an administrator. Sign in to that account with its "
+            "password and link it from the profile page, or put the person in group '%s' and let "
+            "that group manage administrators.",
+            provider_username, user.name, admin_group,
+        )
+        flash(_("Login failed: No user account is linked to your %(provider)s account. "
+               "Please contact your administrator to create an account or link your existing account.",
+               provider=generic.get('provider_name', 'generic')), category="error")
+        return _oauth_failure_redirect("generic")
 
     if not user:
         user = ub.User()
@@ -646,6 +674,7 @@ def bind_oauth_or_register(provider_id, provider_user_id, redirect_url, provider
                 log.warning("User %s tried to link OAuth account already bound to user %s",
                             current_user.id, oauth_entry.user_id)
                 return redirect(url_for('web.profile'))
+            sign_ins.by(sign_ins.SINGLE_SIGN_ON)
             login_user(oauth_entry.user)
             log.debug("You are now logged in as: '%s'", oauth_entry.user.name)
             flash(_("Success! You are now logged in as: %(nickname)s", nickname=oauth_entry.user.name),

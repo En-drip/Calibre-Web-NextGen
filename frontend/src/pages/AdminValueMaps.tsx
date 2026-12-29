@@ -1,28 +1,34 @@
 import { Link } from 'wouter';
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowRight, Check, ChevronLeft, Download, Plus, RotateCcw, Trash2, Upload, Wand2 } from 'lucide-react';
+import { ArrowRight, Check, Download, Plus, RotateCcw, Trash2, Upload, Wand2 } from 'lucide-react';
 import { ApiError, apiGet, apiPost, apiPut } from '../lib/api';
 import { formatAuthors } from '../lib/authors';
 import { useT } from '../lib/i18n';
 import { EmptyState } from '../components/EmptyState';
 import { SpinnerCentered } from '../components/Spinner';
+import { PageLayout } from '../components/PageLayout';
+import { PAGE_ICONS } from '../lib/pageIcons';
 import styles from './AdminValueMaps.module.css';
 
 type Field = 'tags';
+
+type NewValues = 'rules' | 'known' | 'off';
 
 interface Rule { incoming: string; targets: string[] }
 interface LibraryValue { name: string; count: number; covered: boolean }
 interface Change { book_id: number; title: string; authors: string[]; before: string[]; after: string[] }
 interface SetRow extends Change { id: number; status: string; error: string | null }
+interface RuleChange { field: string; incoming: string; before: string[] | null; after: string[] | null; status: string }
 interface SetSummary {
   id: number; source: string; status: 'proposed' | 'applied' | 'undone';
   created_at: string | null; applied_at: string | null; counts: Record<string, number>;
+  rule_changes?: RuleChange[]; books?: number;
 }
 interface SetDetail extends SetSummary { changes: SetRow[] }
 interface MapState {
   preview_token: string; field: Field; multi: boolean; rules: Rule[]; values: LibraryValue[]; changes: Change[];
-  history: SetSummary[]; files_rewritten: boolean;
+  history: SetSummary[]; files_rewritten: boolean; new_values: NewValues;
 }
 interface RunResponse {
   written: number;
@@ -34,6 +40,15 @@ interface RunResponse {
 
 const FIELDS: { id: Field; label: string }[] = [
   { id: 'tags', label: 'Tags' },
+];
+
+const NEW_VALUES: { id: NewValues; label: string; hint: string }[] = [
+  { id: 'rules', label: 'Apply the rules',
+    hint: 'Tags no rule covers are kept.' },
+  { id: 'known', label: 'Apply the rules and leave out unknown tags',
+    hint: 'A new tag is only kept if a rule names it or a book in the library already has it.' },
+  { id: 'off', label: 'Do nothing',
+    hint: 'New books and fetched metadata keep their tags. The rules only run from this page.' },
 ];
 
 const endpoint = (field: Field) => `/api/v1/admin/value-maps/${field}`;
@@ -118,6 +133,7 @@ function FieldPanel({ field }: { field: Field }) {
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
+  const [newValuesFailure, setNewValuesFailure] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -224,6 +240,20 @@ function FieldPanel({ field }: { field: Field }) {
     }
   };
 
+  const chooseNewValues = async (mode: NewValues) => {
+    const before = data.new_values;
+    const show = (new_values: NewValues) => queryClient.setQueryData<MapState>(
+      ['value-map', field], (current) => (current ? { ...current, new_values } : current));
+    setNewValuesFailure(null);
+    show(mode);
+    try {
+      show((await apiPut<{ new_values: NewValues }>(`${endpoint(field)}/new-values`, { mode })).new_values);
+    } catch (e) {
+      show(before);
+      setNewValuesFailure(errorText(e));
+    }
+  };
+
   const apply = () => run(async () => {
     // The preview becomes a stored change set, then that exact set is applied;
     // a book that changed in between is skipped and reported, not overwritten.
@@ -237,6 +267,19 @@ function FieldPanel({ field }: { field: Field }) {
 
   const undo = (setId: number) => run(
     () => apiPost<RunResponse>(`/api/v1/admin/change-sets/${setId}/undo`), 'undo');
+
+  // A Tags page edit stores the edited tag's own rule first; rules that
+  // pointed at it come after.
+  const describe = (item: SetSummary) => {
+    if (item.source !== 'tags_page') return t('Clean-up run');
+    const own = (item.rule_changes ?? [])[0];
+    if (!own) return t('Tags page edit');
+    const extra = (item.rule_changes ?? []).length - 1;
+    const main = (own.after ?? []).length === 0
+      ? t('Tags page: rule drops “{name}”', { name: own.incoming })
+      : t('Tags page: rule “{from}” → “{to}”', { from: own.incoming, to: (own.after ?? []).join(', ') });
+    return extra > 0 ? `${main} ${t('(and {n} rules that pointed at it)', { n: extra })}` : main;
+  };
 
   return (
     <>
@@ -290,6 +333,20 @@ function FieldPanel({ field }: { field: Field }) {
           </ul>
         )}
 
+      </section>
+
+      <section className={styles.card}>
+        <fieldset className={styles.choices}>
+          <legend>{t('New books and fetched metadata')}</legend>
+          {NEW_VALUES.map((item) => (
+            <label key={item.id} className={styles.choice}>
+              <input type="radio" name={`${field}-new-values`} value={item.id}
+                checked={data.new_values === item.id} onChange={() => void chooseNewValues(item.id)} />
+              <span>{t(item.label)}<span className={styles.choiceHint}>{t(item.hint)}</span></span>
+            </label>
+          ))}
+        </fieldset>
+        {newValuesFailure && <p className={styles.problem} role="alert">{newValuesFailure}</p>}
       </section>
 
       <section className={styles.card} aria-labelledby={`${field}-values`}>
@@ -409,9 +466,13 @@ function FieldPanel({ field }: { field: Field }) {
             {data.history.map((item) => (
               <li key={item.id} className={styles.historyRow}>
                 <span>
-                  <span className={styles.incoming}>{item.applied_at ? new Date(item.applied_at).toLocaleString() : `#${item.id}`}</span>
+                  <span className={styles.incoming}>{describe(item)}</span>
                   <span className={styles.historyCounts}>
-                    {Object.entries(item.counts).map(([key, n]) => `${t(key)} ${n}`).join(' · ')}
+                    {[
+                      item.applied_at ? new Date(item.applied_at).toLocaleString() : `#${item.id}`,
+                      t('{n} books', { n: item.books ?? 0 }),
+                      ...Object.entries(item.counts).filter(([key]) => key !== item.status).map(([key, n]) => `${t(key)} ${n}`),
+                    ].join(' · ')}
                   </span>
                 </span>
                 {item.status === 'applied' ? (
@@ -445,16 +506,11 @@ export function AdminValueMaps() {
   };
 
   return (
-    <div className={styles.container}>
-      <Link href="/admin" className={styles.back}>
-        <ChevronLeft size={16} aria-hidden="true" focusable={false} /> {t('Admin')}
-      </Link>
-      <div className={styles.heading}>
-        <Wand2 aria-hidden="true" focusable="false" />
-        <h1>{t('Metadata clean-up')}</h1>
-      </div>
-      <p className={styles.intro}>
-        {t('One map per field. A rule turns a value into another (rename), several (split) or none (drop), matching regardless of case and accents. Values no rule covers stay as they are. Nothing changes in the library until you apply the preview.')}
+    <PageLayout width="text" title={t('Metadata clean-up')} icon={PAGE_ICONS.metadataCleanup}
+      back={{ href: '/admin', label: t('Admin') }}
+      hint={t('One map per field. A rule turns a value into another (rename), several (split) or none (drop), matching regardless of case and accents. Books already in the library only change when you apply the preview.')}>
+      <p className={styles.pageNote}>
+        {t('A rename, merge or delete on the Tags page adds a rule here only when “Also add a rule” is ticked. Every edit made there is listed in History, where it can be undone.')}
       </p>
       <div className={styles.tabs} role="tablist" aria-label={t('Field')} onKeyDown={onTabKeyDown}>
         {FIELDS.map((item) => (
@@ -469,6 +525,6 @@ export function AdminValueMaps() {
         className={styles.panel}>
         <FieldPanel key={field} field={field} />
       </div>
-    </div>
+    </PageLayout>
   );
 }

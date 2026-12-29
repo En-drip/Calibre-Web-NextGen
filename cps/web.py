@@ -40,7 +40,9 @@ from .services.ereader_send import (
     ereader_addresses, other_users_with_ereader, record_email_activity,
     send_includes_own_address,
 )
-from .services import app_passwords, ereader_scope, reading_position, discover_source as discover_source_service
+from .email_change import address_to_confirm, apply_code, change_own_email, send_code
+from .services.activity import record_failed_login, record_read
+from .services import app_passwords, ereader_scope, reading_position, sign_ins, discover_source as discover_source_service
 from .services.read_status import stop_reading as stop_reading_status
 from .search import render_search_results, render_adv_search_results
 from .gdriveutils import getFileFromEbooksFolder, do_gdrive_download
@@ -49,13 +51,15 @@ from .helper import check_valid_domain, check_email, check_username, \
     send_registration_mail, check_send_to_ereader, check_read_formats, tags_filters, reset_password, valid_email, \
     edit_book_read_status, valid_password, get_kosync_progress_display, get_sendable_book, set_inline_filename
 from .pagination import Pagination
-from .sort_orders import BOOK_SORT_ORDERS, DEFAULT_SORT, book_sort_order, viewer_id
+from .sort_orders import BOOK_SORT_ORDERS, DEFAULT_SORT, SERIES_NAME_SORTS, book_sort_order, viewer_id
 from .unicode_collation import locale_sort_key, locale_initial, unicode_sort_key
 from .cw_babel import get_collation_locale
 from .custom_column_sort import (
     load_configured_columns,
     resolve as resolve_custom_column_sort,
     resolve_magic_shelf_sort,
+    clean_shelf_sort,
+    shelf_sort_choices,
 )
 from .custom_column_visibility import retryable_column_reads, BROWSABLE_DATATYPES, browsable_columns, is_cc_visible, save_cc_visibility
 from .redirect import get_redirect_location
@@ -70,8 +74,12 @@ from .kobo_sync_status import change_archived_books
 from . import limiter, rate_limits
 from .services.worker import WorkerThread
 from .services.parallel import run_blocking as _run_blocking
+from .services.s6_status import CRITICAL_LONGRUNS as _CRITICAL_LONGRUNS, check_s6_service_status as _check_s6_service_status
 from .tasks_status import render_task_status
-from .usermanagement import user_login_required
+from .usermanagement import (
+    LOCAL_SIGN_IN_KEY, can_choose_local_sign_in, load_user_from_reverse_proxy_header,
+    proxy_account_to_return_to, reverse_proxy_username, user_login_required,
+)
 from .string_helper import strip_whitespaces
 from .logout import cleanup_local_logout
 from .reader_settings import (
@@ -82,9 +90,7 @@ from .user_preferences import set_checkbox_preference_from_form
 from .services import reader_fonts
 
 # CWA Imports
-import shutil
 import sqlite3
-import subprocess
 import threading
 import time
 
@@ -749,9 +755,14 @@ def _sort_join(order):
     return order[2] if order and len(order) > 2 else ()
 
 
+def _is_whole_order(order):
+    """True for a sort that only works with all of its terms, in its own order."""
+    return bool(_sort_join(order)) or order[1] in ('ratingdesc', 'ratingasc', *SERIES_NAME_SORTS)
+
+
 def _category_order(order, *secondary):
     """Keep category grouping for built-ins, but never truncate custom order."""
-    return list(order[0]) if _sort_join(order) or order[1] in ('ratingdesc', 'ratingasc') else [order[0][0], *secondary]
+    return list(order[0]) if _is_whole_order(order) else [order[0][0], *secondary]
 
 
 def _sortable_custom_columns():
@@ -770,6 +781,12 @@ def _sortable_custom_columns():
 def classic_sort_template_context():
     # Resolve only when a compatible book organizer renders its menu.
     return {"classic_sort_columns": _sortable_custom_columns}
+
+
+@web.app_context_processor
+def reverse_proxy_sign_in_context():
+    return {"can_choose_local_sign_in": can_choose_local_sign_in(),
+            "proxy_account_to_return_to": proxy_account_to_return_to}
 
 
 def cwa_get_library_location() -> str:
@@ -1018,7 +1035,7 @@ def render_discover_books(book_id):
         )
         pagination = Pagination(1, config.config_books_per_page, config.config_books_per_page)
         return render_title_template('index.html', random=false(), entries=entries, pagination=pagination, id=book_id,
-                                     title=_("Discover (Random Books)"), page="discover",
+                                     title=_("Discover"), page="discover",
                                      discover_source_state=_classic_discover_source_state(),
                                      discover_source_available=source_available)
     else:
@@ -1118,7 +1135,7 @@ def render_publisher_books(page, book_id, order):
         entries, random, pagination = calibre_db.fill_indexpage(page, 0,
                                                                 db.Books,
                                                                 db.Publishers.name == None,
-                                                                list(order[0]) if _sort_join(order) else [db.Series.name, order[0][0], db.Books.series_index],
+                                                                list(order[0]) if _is_whole_order(order) else [db.Series.name, order[0][0], db.Books.series_index],
                                                                 True, config.config_read_column,
                                                                 db.books_publishers_link,
                                                                 db.Books.id == db.books_publishers_link.c.book,
@@ -1135,7 +1152,7 @@ def render_publisher_books(page, book_id, order):
                                                                     db.Books,
                                                                     db.Books.publishers.any(
                                                                         db.Publishers.id == book_id),
-                                                                    list(order[0]) if _sort_join(order) else [db.Series.name, order[0][0],
+                                                                    list(order[0]) if _is_whole_order(order) else [db.Series.name, order[0][0],
                                                                                                                db.Books.series_index],
                                                                     True, config.config_read_column,
                                                                     db.books_series_link,
@@ -1521,8 +1538,9 @@ def render_magic_shelf(shelf_id, sort_param, page):
         abort(403)
     
     custom_sort_columns = load_configured_columns(config)
+    # The shelf's own order comes before the one last used on any smart shelf.
     requested_sort = (
-        current_user.get_view_property("magicshelf", "stored")
+        shelf.default_sort or current_user.get_view_property("magicshelf", "stored")
         if sort_param == "stored"
         else sort_param
     )
@@ -1551,7 +1569,8 @@ def render_magic_shelf(shelf_id, sort_param, page):
             sort_order=sort_order,
             sort_param=resolved_sort.key,
             sort_join=resolved_sort.join,
-            bypass_cache=bypass_cache
+            bypass_cache=bypass_cache,
+            browsing=True,
         )
         log.debug(f"Magic shelf {shelf_id} returned {len(books)} books out of {total_count} total")
 
@@ -1586,6 +1605,15 @@ def render_magic_shelf(shelf_id, sort_param, page):
             self.Books = book
     
     entries = [Entry(book) for book in books]
+    # On a shared shelf, the books this reader doesn't have yet (#2719).
+    books_to_add = set()
+    if (magic_shelf.shows_whole_library(shelf, current_user)
+            and user_library.mode_for_user(current_user) == constants.LIBRARY_MODE_PERSONAL):
+        page_ids = {int(book.id) for book in books}
+        books_to_add = page_ids - {int(book_id) for (book_id,) in (
+            ub.session.query(ub.UserLibraryBook.book_id)
+            .filter(ub.UserLibraryBook.user_id == int(current_user.id),
+                    ub.UserLibraryBook.book_id.in_(page_ids)))}
     
     # Check if this shelf is hidden by current user (for public shelves)
     is_hidden = False
@@ -1602,22 +1630,13 @@ def render_magic_shelf(shelf_id, sort_param, page):
                                  page="magicshelf",
                                  shelf=shelf,
                                  is_hidden_shelf=is_hidden,
+                                 books_to_add=books_to_add,
                                  id=shelf_id, 
                                  order=order[1],
                                  custom_sort_columns=custom_sort_columns)
 
 
 # ################################### Health Check ##################################################################
-
-# The longruns whose liveness directly determines whether the container is
-# functionally useful. ``cwa-ingest-service`` watches /cwa-book-ingest and
-# moves new files into the library; ``metadata-change-detector`` propagates
-# metadata edits back to the underlying book files. If either has died and
-# isn't being restarted, the container can still serve /health and read
-# metadata.db but the user-visible features dependent on those services are
-# broken — exactly the failure mode reported in fork #193 (droM4X) and the
-# ~200k-book production trace from @FRaccie.
-_CRITICAL_LONGRUNS = ("cwa-ingest-service", "metadata-change-detector")
 
 # A metadata writer is normal during ingest, checksum backfill, or a direct
 # calibredb operation.  Waiting on SQLite's busy timeout here is unsafe:
@@ -1702,49 +1721,6 @@ def _probe_metadata_db():
     finally:
         if conn is not None:
             conn.close()
-
-
-def _check_s6_service_status():
-    """Probe live state of each :data:`_CRITICAL_LONGRUNS` longrun via
-    ``s6-rc -a list``.
-
-    ``s6-rc -a list`` enumerates the services currently active under
-    s6-rc and returns their names on stdout. Stopping a service via
-    ``s6-rc -d change <name>`` removes it from this output, so membership
-    is a reliable "is the service currently up" signal. We use this
-    primitive rather than ``s6-svstat`` because the latter requires read
-    access to ``/run/service/<svc>/supervise/`` (root-only in the lsio
-    base image) while the Flask app runs as ``abc``. ``s6-rc -a list``
-    reads world-readable state under ``/run/s6/db`` and works fine for
-    unprivileged callers — that's the same primitive the existing
-    ``scripts/check-cwa-services.sh`` (consumed by the admin UI's "Check
-    NextGen Status" action) already relies on.
-
-    Returns a dict ``{service_name: "up" | "down" | "unknown"}``. The
-    ``unknown`` value covers any environment where ``s6-rc`` isn't on
-    PATH (the unit-test harness, dev compose without s6, k8s sidecars) —
-    not a known-bad state, so the caller treats ``unknown`` as a no-op
-    for the 503 decision.
-    """
-    s6_rc = shutil.which("s6-rc")
-    if not s6_rc:
-        return {service: "unknown" for service in _CRITICAL_LONGRUNS}
-
-    try:
-        completed = subprocess.run(
-            [s6_rc, "-a", "list"],
-            capture_output=True,
-            text=True,
-            timeout=1,
-        )
-    except (subprocess.TimeoutExpired, OSError):
-        return {service: "unknown" for service in _CRITICAL_LONGRUNS}
-
-    if completed.returncode != 0:
-        return {service: "unknown" for service in _CRITICAL_LONGRUNS}
-
-    active = {line.strip() for line in completed.stdout.splitlines() if line.strip()}
-    return {service: ("up" if service in active else "down") for service in _CRITICAL_LONGRUNS}
 
 
 def _run_single_flight_health_probe(gate, probe, already_running_result, label):
@@ -1866,6 +1842,7 @@ def index(page):
     if spa.classic_index_redirects_to_spa():
         return redirect(spa.spa_shell_url())
 
+    user_library.add_new_books()
     if current_user.is_authenticated and current_user.role_admin():
         arch_warning = helper.check_architecture()
         if arch_warning:
@@ -2052,6 +2029,7 @@ def create_magic_shelf():
                 rules=rules,
                 icon=icon,
                 kobo_sync=kobo_sync,
+                default_sort=clean_shelf_sort(data.get('default_sort')),
                 is_public=1 if is_public else 0
             )
             ub.session.add(new_shelf)
@@ -2096,6 +2074,7 @@ def create_magic_shelf():
                                  kobo_magic_sync_enabled=bool(config.config_kobo_sync_magic_shelves),
                                  koreader_sync=ereader_scope.koreader_library_on(),
                                  allowed_icons=ALLOWED_ICONS,
+                                 sort_choices=shelf_sort_choices(config),
                                  rule_schema=magic_shelf.build_rule_schema_for_locale(get_locale()))
 
 
@@ -2186,6 +2165,8 @@ def edit_magic_shelf(shelf_id):
             shelf.rules = rules
             shelf.icon = icon
             shelf.kobo_sync = kobo_sync
+            if 'default_sort' in data:
+                shelf.default_sort = clean_shelf_sort(data['default_sort'])
             shelf.is_public = 1 if is_public else 0
             flag_modified(shelf, "rules")
             if current_user.opds_only_shelves_sync and 'opds_expose' in data:
@@ -2234,6 +2215,7 @@ def edit_magic_shelf(shelf_id):
                                  kobo_magic_sync_enabled=bool(config.config_kobo_sync_magic_shelves),
                                  koreader_sync=ereader_scope.koreader_library_on(),
                                  allowed_icons=ALLOWED_ICONS,
+                                 sort_choices=shelf_sort_choices(config),
                                  rule_schema=magic_shelf.build_rule_schema_for_locale(get_locale()))
 
 
@@ -2269,6 +2251,7 @@ def duplicate_magic_shelf(shelf_id):
             name=new_name,
             icon=shelf.icon,
             rules=shelf.rules.copy() if shelf.rules else {},
+            default_sort=shelf.default_sort,
             is_system=False,  # Duplicates are never system shelves
             is_public=0  # Duplicates start as private
         )
@@ -2315,6 +2298,7 @@ def delete_magic_shelf(shelf_id):
         ub.session.query(ub.OpdsMagicShelfExposure).filter_by(shelf_id=shelf_id).delete()
         # Delete any hide records for this shelf
         ub.session.query(ub.HiddenMagicShelfTemplate).filter_by(shelf_id=shelf_id).delete()
+        magic_shelf.forget_in_saved_orders([shelf_id])
         # Delete the shelf
         ub.session.delete(shelf)
         ub.session_commit()
@@ -2929,14 +2913,14 @@ def render_cc_category(page, col_id, path, order):
         # up to /custom_column/<id>
         return render_title_template(
             'index.html', random=random, entries=entries, pagination=pagination,
-            id=path,
+            id=hierarchy.classic_route_path(path),
             # layout.html and index.html print title with |safe; a stored value
             # is text an edit-role user chose, so it is escaped here
             title=_("%(column)s: %(name)s", column=escape(col.name), name=escape(path)),
             # Sort and paging retain this custom-column path, including slashes.
             page="cc_%d" % col_id, order=order[1],
             breadcrumbs=[[ (col.name, '') ] + hierarchy.breadcrumb_trail(path)],
-            subcategories=node['children'], col_id=col_id)
+            subcategories=node['children'], col_id=col_id, cc_hierarchy=True)
 
     if path:
         # A flat node is an exact-value match with no descendants, so it has
@@ -3408,20 +3392,6 @@ def register():
 
 def handle_login_user(user, remember, message, category):
     login_user(user, remember=remember)
-    
-    # Track login activity
-    try:
-        from cps.cwa_db_loader import load_cwa_db
-        CWA_DB = load_cwa_db().CWA_DB
-        cwa_db = CWA_DB()
-        cwa_db.log_activity(
-            user_id=int(user.id),
-            user_name=user.name,
-            event_type='LOGIN'
-        )
-    except Exception as e:
-        log.debug(f"Failed to log login activity: {e}")
-    
     flash(message, category=category)
     rate_limits.clear_current_limits(limiter)
 
@@ -3469,11 +3439,71 @@ def render_login(username="", password=""):
                                  mail=config.get_mail_server_configured(), page="login")
 
 
+def _oauth_auto_forward_enabled():
+    return (
+        config.config_login_type == constants.LOGIN_OAUTH
+        and (config.config_disable_standard_login
+             or getattr(config, "config_enable_oauth_auto_forward", False))
+        and feature_support['oauth']
+    )
+
+
+def _end_local_session_keeping_interface():
+    """Sign out as cleanup_local_logout does, but stay on classic if you were there."""
+    classic = flask_session.get(spa.CLASSIC_SESSION_KEY)
+    cleanup_local_logout()
+    if classic:
+        spa.prefer_classic_for_session()
+
+
 @web.route('/login', methods=['GET'])
 def login():
+    # #3289: with header login on, the proxy signs every request in. ``?local=1``
+    # signs this browser out and shows the password form; ``?local=0`` goes back.
+    if oauth_auto_redirect.local_login_requested(request.args) and can_choose_local_sign_in():
+        # An older session may lie under the proxy's: end it, so what follows is
+        # always a fresh sign-in.
+        _end_local_session_keeping_interface()
+        flask_session[LOCAL_SIGN_IN_KEY] = reverse_proxy_username(request).lower()
+        if spa.preferred_spa_html_request():
+            # Straight to the form: with guest browsing on, the shell itself
+            # would open the library.
+            next_url = oauth_auto_redirect.validated_relative_next(request.args)
+            query = "?" + urlencode({"next": next_url}) if next_url else ""
+            return redirect(f"{spa.spa_shell_url()}login{query}")
+        return render_login()
+    if (flask_session.get(LOCAL_SIGN_IN_KEY) and request.args.get(oauth_auto_redirect.LOCAL_LOGIN_PARAMETER)
+            == oauth_auto_redirect.LOCAL_LOGIN_OFF_VALUE):
+        _end_local_session_keeping_interface()
+        return redirect(url_for('web.index'))
+
     if current_user is not None and current_user.is_authenticated:
         oauth_auto_redirect.clear_auto_redirect_state(flask_session)
         return redirect(url_for('web.index'))
+
+    if config.config_login_type != constants.LOGIN_OAUTH:
+        oauth_auto_redirect.clear_auto_redirect_state(flask_session)
+
+    # A no-JS browser reaches the fixed Classic feedback URL from the SPA
+    # shell. On login-required instances the index decorator redirects here
+    # before index() can stamp the opt-out, with that URL nested in ``next``.
+    # Finish the handoff on the Classic login surface; sending it back to the
+    # SPA would repeat shell -> feedback index -> login forever. The predicate
+    # accepts only our prefix-scoped marker and never redirects to ``next``.
+    requested_next = request.args.get("next")
+    logout_return = flask_session.get(oauth_auto_redirect.LOGOUT_RETURN_KEY)
+    manual_logout_return = (
+        logout_return is not None
+        and logout_return == oauth_auto_redirect.logout_return_fingerprint(requested_next)
+    )
+    if manual_logout_return:
+        # Refreshing an intentional sign-in screen is not a redirect loop.
+        flask_session.pop(oauth_auto_redirect.LOGIN_REDIRECT_COUNT_KEY, None)
+    if spa.classic_fallback_requested_from_next(requested_next):
+        response = make_response(render_login())
+        spa.prefer_classic_for_session()
+        spa.clear_prefer_spa_cookie(response)
+        return response
 
     # Start the sole configured provider before the SPA preference redirect so
     # Classic- and SPA-preferring browsers behave consistently. ``?local=1``
@@ -3484,10 +3514,7 @@ def login():
     # explicit auto-forward setting additionally allows an admin to auto-start
     # the sole provider while retaining local credentials as a break-glass
     # path through ``?local=1``.
-    if (config.config_login_type == constants.LOGIN_OAUTH
-            and (config.config_disable_standard_login
-                 or getattr(config, "config_enable_oauth_auto_forward", False))
-            and feature_support['oauth']):
+    if _oauth_auto_forward_enabled() and not manual_logout_return:
         oauth_endpoint, next_url = oauth_auto_redirect.auto_redirect_decision(
             request.args,
             oauth_bb.get_oauth_blueprints(),
@@ -3502,24 +3529,11 @@ def login():
                 values["next"] = next_url
             return redirect(url_for(oauth_endpoint, **values))
 
-    if config.config_login_type != constants.LOGIN_OAUTH:
-        oauth_auto_redirect.clear_auto_redirect_state(flask_session)
-
-    # A no-JS browser reaches the fixed Classic feedback URL from the SPA
-    # shell. On login-required instances the index decorator redirects here
-    # before index() can stamp the opt-out, with that URL nested in ``next``.
-    # Finish the handoff on the Classic login surface; sending it back to the
-    # SPA would repeat shell -> feedback index -> login forever. The predicate
-    # accepts only our prefix-scoped marker and never redirects to ``next``.
-    if spa.classic_fallback_requested_from_next(request.args.get("next")):
-        response = make_response(render_login())
-        spa.prefer_classic_for_session()
-        spa.clear_prefer_spa_cookie(response)
-        return response
-
     # Every configured login mode has an SPA authentication path. Only the
-    # transient Classic escape hatch keeps this browser session on Classic login.
-    if spa.preferred_spa_html_request():
+    # transient Classic escape hatch keeps this browser session on Classic login,
+    # and a server without a library: there every page of the new interface leads
+    # to the classic setup page, and that one leads here.
+    if getattr(config, "db_configured", True) and spa.preferred_spa_html_request():
         # The destination is fixed and app-owned. spa_shell_url() preserves a
         # valid reverse-proxy subpath while rejecting hostile forwarded prefixes;
         # ``next`` is carried only as encoded data for the SPA's strict
@@ -3652,21 +3666,7 @@ def login_post():
                 ip_address = request.remote_addr
                 log.warning('LDAP Login failed for user "%s" IP-address: %s', username, ip_address)
                 
-                # Track failed login attempt
-                try:
-                    from cps.cwa_db_loader import load_cwa_db
-                    CWA_DB = load_cwa_db().CWA_DB
-                    cwa_db = CWA_DB()
-                    cwa_db.log_activity(
-                        user_id=None,
-                        user_name='Anonymous',
-                        event_type='LOGIN_FAILED',
-                        item_id=None,
-                        item_title=None,
-                        extra_data=json.dumps({'username_attempted': username, 'ip': ip_address, 'method': 'LDAP'})
-                    )
-                except Exception as e:
-                    log.debug(f"Failed to log failed login attempt: {e}")
+                record_failed_login(username, ip_address, 'LDAP')
                 
                 flash(_(u"Wrong Username or Password"), category="error")
     else:
@@ -3695,21 +3695,7 @@ def login_post():
             else:
                 log.warning('Login failed for user "{}" IP-address: {}'.format(username, ip_address))
                 
-                # Track failed login attempt
-                try:
-                    from cps.cwa_db_loader import load_cwa_db
-                    CWA_DB = load_cwa_db().CWA_DB
-                    cwa_db = CWA_DB()
-                    cwa_db.log_activity(
-                        user_id=None,
-                        user_name='Anonymous',
-                        event_type='LOGIN_FAILED',
-                        item_id=None,
-                        item_title=None,
-                        extra_data=json.dumps({'username_attempted': username, 'ip': ip_address, 'method': 'standard'})
-                    )
-                except Exception as e:
-                    log.debug(f"Failed to log failed login attempt: {e}")
+                record_failed_login(username, ip_address, 'standard')
                 
                 flash(_(u"Wrong Username or Password"), category="error")
     return render_login(username, form.get("password", ""))
@@ -3721,14 +3707,31 @@ def logout():
     cleanup_local_logout()
 
     log.debug("User logged out")
+    login_url = url_for("web.login")
+    auto_forward = (_oauth_auto_forward_enabled()
+                    and oauth_auto_redirect.single_active_oauth_endpoint(
+                        oauth_bb.get_oauth_blueprints()))
     if config.config_anonbrowse:
-        location = get_redirect_location(request.args.get('next', None), "web.login")
-    else:
-        location = None
-    if location:
-        return redirect(location)
-    else:
-        return redirect(url_for('web.login'))
+        location = get_redirect_location(request.args.get("next"), "web.login")
+        if location and location != login_url:
+            if auto_forward and (logout_return := oauth_auto_redirect.logout_return_fingerprint(
+                    location)):
+                # Keep the guest return. If the page requires sign-in, skip
+                # auto-forward when that page sends this browser to login.
+                flask_session[oauth_auto_redirect.LOGOUT_RETURN_KEY] = logout_return
+            return redirect(location)
+
+    # Where the proxy signs people in, signing out hands the browser back to it.
+    if auto_forward and not (config.config_allow_reverse_proxy_header_login
+                             and load_user_from_reverse_proxy_header(request)):
+        # The identity provider may still have a session. Let the user choose
+        # when to sign in again instead of immediately sending them back there.
+        query = urlencode({
+            oauth_auto_redirect.LOCAL_LOGIN_PARAMETER: oauth_auto_redirect.LOCAL_LOGIN_VALUE,
+        })
+        return redirect(f"{spa.mount_prefix()}/login?{query}")
+
+    return redirect(login_url)
 
 
 # ################################### Users own configuration #########################################################
@@ -3755,6 +3758,7 @@ def change_profile(kobo_support, hardcover_support, local_oauth_check, oauth_sta
         if current_user.role_passwd() or current_user.role_admin():
             if to_save.get("password", "") != "":
                 current_user.password = generate_password_hash(valid_password(to_save.get("password")))
+                sign_ins.end_others(current_user.id)
         if to_save.get("kindle_mail", current_user.kindle_mail) != current_user.kindle_mail:
             current_user.kindle_mail = valid_email(to_save.get("kindle_mail"))
         if to_save.get("kindle_mail_subject", current_user.kindle_mail_subject) != current_user.kindle_mail_subject:
@@ -3762,8 +3766,11 @@ def change_profile(kobo_support, hardcover_support, local_oauth_check, oauth_sta
         new_email = valid_email(to_save.get("email", current_user.email))
         if not new_email:
             raise Exception(_("Email can't be empty and has to be a valid Email"))
-        if new_email != current_user.email:
-            current_user.email = check_email(new_email, current_user.id)
+        if to_save.get("email_code", "").strip():
+            apply_code(current_user, to_save["email_code"])
+            email_to_confirm = None
+        else:
+            email_to_confirm = change_own_email(current_user, new_email)
         if current_user.role_admin():
             if to_save.get("name", current_user.name) != current_user.name:
                 # Query username, if not existing, change
@@ -3801,7 +3808,7 @@ def change_profile(kobo_support, hardcover_support, local_oauth_check, oauth_sta
             current_user, to_save, "show_original_filename",
             "show_original_filename_present",
         )
-        for rating_preference in ('show_library_rating', 'share_book_ratings'):
+        for rating_preference in ('show_library_rating', 'show_personal_rating_and_review', 'share_book_ratings'):
             set_checkbox_preference_from_form(current_user, to_save, rating_preference,
                                               rating_preference + '_present')
         current_user.hardcover_token = to_save.get("hardcover_token","" ).replace("Bearer ","" ) or None
@@ -4028,11 +4035,13 @@ def change_profile(kobo_support, hardcover_support, local_oauth_check, oauth_sta
                                      kobo_support=kobo_support,
                                      hardcover_support=hardcover_support,
                                      registered_oauth=local_oauth_check,
+                                     email_to_confirm=address_to_confirm(current_user),
                                      oauth_status=oauth_status)
 
     val = 0
     for key, __ in to_save.items():
-        if key.startswith('show') and not key.startswith('show_magic_shelf_') and not key.startswith('show_custom_shelf_'):
+        # Only show_<number> controls sidebar flags. Named preferences share the prefix.
+        if key.startswith('show_') and key[5:].isdecimal():
             try:
                 val += int(key[5:])
             except (ValueError, IndexError) as e:
@@ -4049,8 +4058,16 @@ def change_profile(kobo_support, hardcover_support, local_oauth_check, oauth_sta
             seed_rows_prepared=library_seed_prepared,
             commit=False,
         )
+        if "library_auto_add_present" in to_save and current_user.role_browse_global():
+            user_library.set_auto_add(current_user, "library_auto_add" in to_save)
         ub.session.commit()
-        flash(_("Success! Profile Updated"), category="success")
+        # One message only: the theme draws several on top of each other.
+        if email_to_confirm:
+            send_code(current_user, email_to_confirm)
+            flash(_("We sent a code to %(email)s. Enter it here to change your email address.",
+                    email=email_to_confirm), category="success")
+        else:
+            flash(_("Success! Profile Updated"), category="success")
         log.debug("Profile updated")
         # Redirect to refresh sidebar with updated shelf visibility
         return redirect(url_for('web.profile'))
@@ -4173,6 +4190,7 @@ def profile():
                                  title=_(f"{current_user.name.capitalize()}'s Profile", name=current_user.name),
                                  page="me",
                                  registered_oauth=local_oauth_check,
+                                 email_to_confirm=address_to_confirm(current_user),
                                  oauth_status=oauth_status,
                                  pending_app_password=flask_session.get("pending_app_password"),
                                  app_passwords=ub.session.query(ub.UserAppPassword).filter(
@@ -4303,9 +4321,6 @@ def read_book(book_id, book_format):
     # Track read activity
     if current_user.is_authenticated and not lookup_mode:
         try:
-            from cps.cwa_db_loader import load_cwa_db
-            CWA_DB = load_cwa_db().CWA_DB
-
             # Detect source of book discovery
             source = request.args.get('from', 'direct')
             referer = request.headers.get('Referer', '')
@@ -4321,15 +4336,7 @@ def read_book(book_id, book_format):
                 elif '/shelf' in referer:
                     source = 'shelf'
             
-            cwa_db = CWA_DB()
-            cwa_db.log_activity(
-                user_id=int(current_user.id),
-                user_name=current_user.name,
-                event_type='READ',
-                item_id=book_id,
-                item_title=book.title,
-                extra_data=json.dumps({'format': book_format.upper(), 'source': source})
-            )
+            record_read(current_user, book_id, book.title, book_format, source)
         except Exception as e:
             log.debug(f"Failed to log read activity: {e}")
 
@@ -4383,6 +4390,7 @@ def read_book(book_id, book_format):
     elif book_format.lower() == "pdf":
         log.debug("Start pdf reader for %d", book_id)
         return render_title_template('readpdf.html', pdffile=book_id, title=book.title,
+                                     bookmark=bookmark,
                                      lookup_mode=lookup_mode)
     elif book_format.lower() == "txt":
         log.debug("Start txt reader for %d", book_id)
@@ -4481,7 +4489,8 @@ def show_book(book_id):
         # Offer sending only where send_mail sends: a book reached through a
         # public shelf opens here without membership, but it is not sent.
         entry.email_share_list = (check_send_to_ereader(entry)
-                                  if get_sendable_book(book_id, current_user) else [])
+                                  if config.get_mail_server_configured()
+                                  and get_sendable_book(book_id, current_user) else [])
         entry.reader_list = check_read_formats(entry)
         # Such a book is not in the reader's library either, so the page keeps
         # the library's own controls (shelves, favorite, read and archive

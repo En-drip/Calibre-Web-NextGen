@@ -4,7 +4,7 @@
 
 from datetime import date, datetime
 
-from .. import constants, db
+from .. import constants, db, hierarchy
 from ..clean_html import clean_string
 from ..cover_version import COVER_VERSION_ARG, cover_version_token
 from ..cw_babel import effective_locale
@@ -38,14 +38,14 @@ SIDEBAR_VISIBILITY_BITS = {
 
 # Fork #585 v2: the entries the SPA lets a user reorder in the Customize panel —
 # the browse-by + discovery nav items (each backed by a visibility bit) plus the
-# ``shelves`` block (always visible, only movable). Library / Upload / Admin /
-# Table / Duplicates / Smart-shelves / Tasks / About keep fixed structural
+# ``shelves`` block (always visible, only movable) and the ``smart_shelves``
+# block. Library / Upload / Admin / Table / Duplicates / Tasks / About keep fixed
 # positions and are intentionally NOT reorderable. Order values POSTed to
 # ``/account/sidebar`` are validated against this set.
 ORDERABLE_SIDEBAR_KEYS = [
     "author", "series", "category", "publisher", "language", "rating", "format",
     "favorites", "hot", "random", "best_rated", "archived",
-    "shelves",
+    "shelves", "smart_shelves",
 ]
 
 
@@ -56,23 +56,31 @@ def serialize_sidebar_visibility(user):
     and never over-hides on an unexpected shape)."""
     check = getattr(user, "check_visibility", None)
     if not callable(check):
-        return {key: True for key in SIDEBAR_VISIBILITY_BITS}
-    return {key: bool(check(bit)) for key, bit in SIDEBAR_VISIBILITY_BITS.items()}
+        visible = {key: True for key in SIDEBAR_VISIBILITY_BITS}
+    else:
+        visible = {key: bool(check(bit)) for key, bit in SIDEBAR_VISIBILITY_BITS.items()}
+    # Classic has no such section to switch off, so it has no bit either.
+    visible["smart_shelves"] = _sidebar_property(user, "hide_smart_shelves") is not True
+    return visible
+
+
+def _sidebar_property(user, name):
+    getter = getattr(user, "get_view_property", None)
+    if not callable(getter):
+        return None
+    try:
+        return getter("sidebar", name)
+    except Exception:
+        # view_settings not yet a usable dict (fresh/unmigrated row). The
+        # serializer must never 500 on a read.
+        return None
 
 
 def serialize_sidebar_order(user):
     """Return the user's saved sidebar order (list of keys), or [] when unset.
     Reads ``view_settings['sidebar']['order']`` via ``get_view_property``; stays
     tolerant of objects without the helper (returns [])."""
-    getter = getattr(user, "get_view_property", None)
-    if not callable(getter):
-        return []
-    try:
-        order = getter("sidebar", "order")
-    except Exception:
-        # view_settings not yet a usable dict (fresh/unmigrated row) → default
-        # order. The serializer must never 500 on a read.
-        return []
+    order = _sidebar_property(user, "order")
     return order if isinstance(order, list) else []
 
 
@@ -230,16 +238,30 @@ def serialize_custom_column_value(value, datatype):
     return value.isoformat() if isinstance(value, (datetime, date)) else value
 
 
-def _serialize_custom_columns(book, definitions):
+def _serialize_custom_columns(book, definitions, hierarchical_ids=None,
+                              browsable_ids=None):
+    hierarchical_ids = hierarchical_ids or set()
+    browsable_ids = browsable_ids or set()
     result = []
     for column in definitions or []:
         values = getattr(book, "custom_column_{}".format(column.id), None) or []
         if not values:
             continue
+        # Only text/enumeration columns can be hierarchical; a flat column's
+        # dots (Dewey '778.3') are part of one atomic value, never a trail.
+        is_hierarchical = (column.id in hierarchical_ids
+                           and column.datatype in ("text", "enumeration"))
         serialized_values = []
         for entry in values:
             value = serialize_custom_column_value(getattr(entry, "value", None), column.datatype)
             item = {"value": value, "extra": getattr(entry, "extra", None)}
+            if is_hierarchical and isinstance(value, str):
+                # hierarchy.py owns the interpretation, including its
+                # established handling of empty segments ('Computers..').
+                item["breadcrumbs"] = [
+                    {"name": name, "path": path}
+                    for name, path in hierarchy.breadcrumb_trail(value)
+                ]
             if column.datatype == "comments" and isinstance(value, str):
                 item["value_html"] = clean_string(value, getattr(book, "id", None))
                 item["value"] = None
@@ -250,6 +272,11 @@ def _serialize_custom_columns(book, definitions):
             "name": column.name,
             "datatype": column.datatype,
             "is_multiple": bool(column.is_multiple),
+            "hierarchical": is_hierarchical,
+            # Whether this user may open the column's browse page. Separate
+            # from `hierarchical`: a column can be a hierarchy and still be
+            # hidden from this user. Clients must fail closed when absent.
+            "browsable": column.id in browsable_ids,
             "values": serialized_values,
         })
     return result
@@ -258,6 +285,8 @@ def _serialize_custom_columns(book, definitions):
 def serialize_book_detail(book, read=False, archived=False, favorited=False, hidden=False,
                           in_progress=False, read_status=None,
                           custom_column_definitions=None,
+                          hierarchical_custom_column_ids=None,
+                          browsable_custom_column_ids=None,
                           original_filename=None, annotation_count=0,
                           cover_override=None):
     """Full detail serializer — pure, no Flask/DB imports.
@@ -396,7 +425,9 @@ def serialize_book_detail(book, read=False, archived=False, favorited=False, hid
         "languages": languages,
         "publishers": publishers,
         "identifiers": identifiers,
-        "custom_columns": _serialize_custom_columns(book, custom_column_definitions),
+        "custom_columns": _serialize_custom_columns(
+            book, custom_column_definitions, hierarchical_custom_column_ids,
+            browsable_custom_column_ids),
         "formats": formats,
         # This diagnostic field remains in API data for edit/diagnostic screens;
         # the per-account preference controls presentation on book detail only.

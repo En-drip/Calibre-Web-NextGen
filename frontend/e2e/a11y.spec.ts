@@ -1,6 +1,7 @@
 import { test, expect, Page } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 import { snapshotReaderFrameForAxe } from './readerAxeSnapshot';
+import { supportAskIsDue } from './support-ask';
 
 const isPhoneProject = () => test.info().project.name === 'mobile';
 
@@ -96,6 +97,13 @@ test('edit book: no critical/serious a11y violations', async ({ page }) => {
   test.skip(!idMatch, 'no book available');
   await page.goto(`/app/book/${idMatch![1]}/edit`);
   await axeScan(page, 'edit-book');
+  const seriesIndex = page.getByRole('spinbutton').and(page.locator('input[name="series_index"]'));
+  await seriesIndex.fill('2.5');
+  await seriesIndex.press('ArrowUp');
+  await expect(seriesIndex).toHaveValue('3.5');
+  await seriesIndex.press('ArrowDown');
+  await expect(seriesIndex).toHaveValue('2.5');
+  expect(await seriesIndex.evaluate((field: HTMLInputElement) => field.checkValidity())).toBe(true);
 });
 
 test('smart shelf builder: no critical/serious a11y violations', async ({ page }) => {
@@ -272,7 +280,7 @@ test(`reader/${theme}: TOC traps focus + Escape, named progressbar, no critical/
     item.formats.some(format => format.toLowerCase() === 'epub'));
   expect(book, 'the seeded a11y rig must contain an EPUB').toBeTruthy();
   await page.goto(`/app/book/${book.id}`);
-  const readLink = page.getByRole('link', { name: 'Read now', exact: true });
+  const readLink = page.getByRole('link', { name: /^(Read now|Continue reading)/ });
   await expect(readLink).toBeVisible();
   await readLink.click();
   await page.getByRole('button', { name: /table of contents/i }).waitFor({ state: 'visible', timeout: 30_000 });
@@ -350,6 +358,7 @@ test('book-card destinations are sibling tab stops; selection remains one toggle
 });
 
 test('clickable announcement is a link with a sibling dismiss button', async ({ page }) => {
+  await supportAskIsDue(page);
   await page.goto('/app');
   // The My Library intro occupies the same status slot ahead of the Ko-fi
   // banner in the queue; on a shared/long-lived server it may or may not still
@@ -369,8 +378,8 @@ test('clickable announcement is a link with a sibling dismiss button', async ({ 
   await page.reload();
 
   const banner = page.locator('[data-announcement-id="kofi-support-v1"]');
-  const link = banner.getByRole('link', { name: /Support us on Ko-fi!.*Open Ko-fi/ });
-  const dismissButton = banner.getByRole('button', { name: 'Dismiss Ko-fi support message' });
+  const link = banner.getByRole('link', { name: /You've used Calibre-Web NextGen.*How to help/ });
+  const dismissButton = banner.getByRole('button', { name: 'Dismiss support message' });
   await expect(link).toBeVisible();
   await expect(link.locator(
     'a, button, input, select, textarea, [role="button"], [role="link"], [tabindex]:not([tabindex="-1"])',

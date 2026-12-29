@@ -38,6 +38,7 @@ def service_user(monkeypatch):
     monkeypatch.syspath_prepend(str(SCRIPTS_DIR))
     for var in ("CWA_SERVICE_USER", "CWA_SERVICE_GROUP", "NETWORK_SHARE_MODE"):
         monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)  # only root changes owners
     module = importlib.import_module("service_user")
     return importlib.reload(module)
 
@@ -155,6 +156,7 @@ class TestChownToServiceUser:
         owner = library.stat()
         uid, gid = owner.st_uid + uid_offset, owner.st_gid + gid_offset
         monkeypatch.setattr(service_user, "service_ids", lambda: (uid, gid))
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
         monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
         calls = tmp_path / "chown-args"
         monkeypatch.setenv("CWNG_CHOWN_ARGS", str(calls))
@@ -171,6 +173,28 @@ class TestChownToServiceUser:
             }
         else:
             assert not calls.exists()
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX ownership")
+    def test_only_root_walks_the_library_for_mismatched_owners(
+        self, service_user, monkeypatch, tmp_path
+    ):
+        """#3258: the importer runs as `abc` and walked the whole library after every book."""
+        monkeypatch.setattr(service_user, "service_ids", lambda: (1000, 1000))
+        commands = []
+        monkeypatch.setattr(
+            subprocess, "run",
+            lambda command, **k: commands.append(command)
+            or subprocess.CompletedProcess(command, 0),
+        )
+
+        monkeypatch.setattr(os, "geteuid", lambda: 1000)
+        service_user.chown_to_service_user(tmp_path, "[test]", skip_matching=True)
+        service_user.chown_to_service_user(tmp_path, "[test]")  # a `--user` container (#3212)
+        assert commands == []
+
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        service_user.chown_to_service_user(tmp_path, "[test]", skip_matching=True)
+        assert len(commands) == 1
 
     def test_non_recursive_for_a_single_log_file(self, service_user, monkeypatch, tmp_path):
         monkeypatch.setattr(service_user, "service_ids", lambda: (1000, 1000))
@@ -264,11 +288,11 @@ class TestCallSitesUseTheHelper:
 
         assert "service_user.chown_to_service_user(" in source
 
-    def test_auto_library_still_chowns_all_four_of_its_targets(self):
-        """config dir, library dir, and the calibre plugin dir twice."""
+    def test_auto_library_still_chowns_all_of_its_targets(self):
+        """config dir, library dir, a new metadata.db, and the calibre plugin dir twice."""
         source = (SCRIPTS_DIR / "auto_library.py").read_text()
 
-        assert source.count("service_user.chown_to_service_user(") == 4
+        assert source.count("service_user.chown_to_service_user(") == 5
 
     def test_the_plugin_dir_chown_ignores_network_share_mode(self):
         """The calibre config dir is a local volume even when the library is on NFS.
@@ -278,4 +302,4 @@ class TestCallSitesUseTheHelper:
         """
         source = (SCRIPTS_DIR / "auto_library.py").read_text()
 
-        assert source.count("respect_network_share_mode=False") == 2
+        assert source.count("respect_network_share_mode=False") == 3

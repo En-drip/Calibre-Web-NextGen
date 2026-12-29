@@ -12,7 +12,10 @@ from flask import (
     Response,
     abort,
     current_app,
+    jsonify,
     redirect,
+    send_from_directory,
+    url_for,
     has_request_context,
     session as flask_session,
 )
@@ -88,7 +91,7 @@ def _inject_spa_flag():
 _SAFE_PREFIX_RE = re.compile(r"^(/[A-Za-z0-9._~-]+)+\Z")
 
 
-def _mount_prefix():
+def mount_prefix():
     """The reverse-proxy path prefix the app is mounted under (e.g. ``/cwa``),
     or ``""`` at the domain root. Sourced from ``request.script_root`` — set by
     ReverseProxied (X-Script-Name) / ProxyFix (X-Forwarded-Prefix) upstream, the
@@ -122,7 +125,7 @@ def mount_cookie_path():
     match between set and delete or the browser keeps both — so both go through
     here. Mirrors how Flask scopes the session cookie (which also follows
     SCRIPT_NAME)."""
-    return _mount_prefix() or "/"
+    return mount_prefix() or "/"
 
 
 def prefer_spa_cookie_path():
@@ -247,10 +250,13 @@ def classic_fallback_requested_from_next(next_url):
     """
     if not next_url:
         return False
-    candidate = urlsplit(next_url)
+    try:
+        candidate = urlsplit(next_url)
+    except ValueError:
+        return False
     if candidate.scheme or candidate.netloc or candidate.fragment:
         return False
-    expected_path = _mount_prefix() + "/"
+    expected_path = mount_prefix() + "/"
     if candidate.path != expected_path:
         return False
     return parse_qsl(candidate.query, keep_blank_values=True) == [
@@ -292,7 +298,7 @@ def spa_shell_url():
     destination.  Reuse the same strict prefix sanitizer that protects the SPA
     shell's asset and API URLs, then append the fixed app-owned route.
     """
-    return f"{_mount_prefix()}/app/"
+    return f"{mount_prefix()}/app/"
 
 
 def spa_shell_choice_url():
@@ -349,6 +355,79 @@ def _csrf_meta_tag():
         generate_csrf(), quote=True)
 
 
+_DEFAULT_APP_NAME = "Calibre-Web NextGen"
+
+
+def _app_names():
+    """(full name, home-screen name) of the installed app: the instance title."""
+    name = (getattr(config, "config_calibre_web_title", None) or "").strip() or _DEFAULT_APP_NAME
+    # Phones cut a label off after about 12 characters.
+    return name, "CW NextGen" if name == _DEFAULT_APP_NAME else name
+
+
+@spa.route("/app/manifest.webmanifest")
+def web_app_manifest():
+    """What a browser needs to install the web app (#2950).
+
+    Installing needs no service worker. The one there is belongs to the books a
+    reader keeps on a device (kept_books_worker).
+    """
+    if not spa_available():
+        abort(404)
+    prefix = mount_prefix()
+    name, short_name = _app_names()
+    icons = [(192, "any", "app-icon-192"), (512, "any", "app-icon-512"),
+             (512, "maskable", "app-icon-maskable-512")]
+    resp = jsonify({
+        "id": prefix + "/app/",
+        "name": name,
+        "short_name": short_name,
+        "start_url": prefix + "/app/",
+        # The whole site, so the classic pages and readers stay in the window.
+        "scope": prefix + "/",
+        "display": "standalone",
+        "background_color": "#141c24",
+        "theme_color": "#141c24",
+        "icons": [{"src": "%s/static/img/%s.png" % (prefix, stem), "type": "image/png",
+                   "sizes": "%dx%d" % (size, size), "purpose": purpose}
+                  for size, purpose, stem in icons],
+    })
+    resp.mimetype = "application/manifest+json"
+    resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
+
+@spa.route("/app/kept-books-worker.js")
+def kept_books_worker():
+    """The service worker behind "Keep on this device".
+
+    Served from here and not from /static, because a worker only reaches pages
+    below its own address. A server without this route answers 404, which makes
+    the browser drop the worker.
+    """
+    if not spa_available():
+        abort(404)
+    resp = send_from_directory(os.path.join(os.path.dirname(__file__), "static", "js"), "kept-books-worker.js",
+                               mimetype="text/javascript")
+    resp.headers["Service-Worker-Allowed"] = mount_prefix() + "/app"
+    resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
+
+@spa.route("/app/kept-books-files.json")
+def kept_books_files():
+    """Every file of the new interface, for a device that keeps it for later."""
+    if not spa_available():
+        abort(404)
+    prefix = mount_prefix()
+    files = sorted(
+        "%s/static/app/%s" % (prefix, os.path.relpath(os.path.join(folder, name), _SPA_DIR).replace(os.sep, "/"))
+        for folder, _folders, names in os.walk(_SPA_DIR) for name in names if name != "index.html")
+    resp = jsonify({"files": files})
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
 def _render_shell(index_path, prefix):
     """Serve the built index.html adapted to the current mount prefix.
 
@@ -390,12 +469,20 @@ def _render_shell(index_path, prefix):
     inject = (
         '<link rel="icon" href="%s/favicon.ico">'
         '<link rel="apple-touch-icon" sizes="180x180" href="%s/img/apple-touch-icon.png">'
+        # use-credentials: a login proxy in front of the server would otherwise
+        # answer the manifest request, which browsers send without cookies.
+        '<link rel="manifest" href="%s" crossorigin="use-credentials">'
+        '<meta name="mobile-web-app-capable" content="yes">'
+        '<meta name="apple-mobile-web-app-capable" content="yes">'
+        '<meta name="apple-mobile-web-app-title" content="%s">'
         '<noscript><meta http-equiv="refresh" content="0;url=%s"></noscript>'
         '<script nomodule>window.location.replace(%s);</script>'
         '<script>window.__CWNG_PREFIX__=%s;window.__CWNG_VERSION__=%s;</script>'
     ) % (
         escaped_static,
         escaped_static,
+        html_escape(prefix + "/app/manifest.webmanifest", quote=True),
+        html_escape(_app_names()[1], quote=True),
         escaped_classic_fallback,
         _inline_script_json(classic_fallback),
         _inline_script_json(prefix),
@@ -444,7 +531,7 @@ def spa_shell(path=""):
         stamp_prefer_spa_cookie(resp)
         return resp
 
-    resp = _render_shell(index_path, _mount_prefix())
+    resp = _render_shell(index_path, mount_prefix())
     # Every shell load retains the downgrade-compatible SPA cookie. An ordinary
     # deep link is not preference-mutating; only the marked Classic control above
     # clears the session escape hatch.
@@ -469,6 +556,11 @@ def pair_shortcut():
     code = normalize_user_code(request.args.get("code", ""))
     if code:
         query["code"] = code
+    elif config.config_remote_login:
+        # A new browser shows a code to type too (the magic link). That page
+        # takes either kind and passes an e-reader's code on to the e-readers
+        # page. Only an e-reader's QR code carries its code here.
+        return redirect(url_for("remotelogin.verify_token"))
     target = "%saccount/devices?%s" % (spa_shell_url(), urlencode(query))
     if not current_user.is_authenticated or current_user.is_anonymous:
         return redirect("%slogin?%s" % (spa_shell_url(), urlencode({"next": target})))

@@ -5,10 +5,13 @@
 # See CONTRIBUTORS for full list of authors.
 
 import os
+import posixpath
 import re
 import zipfile
 from xml.dom import minidom
 from xml.parsers import expat
+from xml.sax.saxutils import escape
+from urllib.parse import unquote, urlsplit
 import argparse
 from pathlib import Path
 import sys
@@ -103,7 +106,7 @@ dirs_json = str(app_paths.dirs_json())
 # Flask web stack into a script that convert_library.py imports at module scope, so both
 # the globals and the import are gone rather than relocated (#995).
 # Log file path
-epub_fixer_log_file = str(app_paths.config_dir() / "epub-fixer.log")
+epub_fixer_log_file = str(app_paths.log_path("epub-fixer.log"))
 
 ### LOGGING
 # Define the logger
@@ -318,7 +321,13 @@ class EPUBFixer:
         try:
             text = data.decode(encoding, errors='strict')
         except Exception:
-            if self.aggressive_mode:
+            text = self._decode_mislabelled_utf8(data) if encoding == 'utf-8' else None
+            if text is not None:
+                # `encoding` keeps the declared name; the text is what changed.
+                self.fixed_problems.append(
+                    f"Repaired letters in {filename}: it claims UTF-8 but holds Windows-1252 text"
+                )
+            elif self.aggressive_mode:
                 try:
                     text = data.decode(encoding, errors='replace')
                     self.decode_warnings.append(
@@ -347,6 +356,34 @@ class EPUBFixer:
 
         return text
 
+    def _decode_mislabelled_utf8(self, data: bytes) -> Optional[str]:
+        """Read a file that claims UTF-8 but holds Windows-1252 letters.
+
+        A Kindle shows such a letter as a replacement character. Only the bytes
+        that aren't UTF-8 are read as Windows-1252, so a file with both kinds
+        keeps its good letters. Returns None, which leaves the file as it is,
+        when the bytes look like another alphabet (Cyrillic, Greek, Chinese...).
+        """
+        if chardet is not None:
+            guess = chardet.detect(data)
+            name = self._normalize_encoding_name(guess.get('encoding')) or ''
+            if (guess.get('confidence') or 0) >= 0.7 and name not in (
+                    'ascii', 'utf-8', 'windows-1252', 'iso-8859-1', 'iso-8859-15', 'windows-1254', 'iso-8859-9'):
+                return None
+        parts, rest = [], data
+        while rest:
+            try:
+                parts.append(rest.decode('utf-8'))
+                break
+            except UnicodeDecodeError as error:
+                parts.append(rest[:error.start].decode('utf-8'))
+                try:
+                    parts.append(rest[error.start:error.start + 1].decode('windows-1252'))
+                except UnicodeDecodeError:
+                    return None
+                rest = rest[error.start + 1:]
+        return ''.join(parts)
+
     def _reencoding_changes_bytes(self, text: str, original: bytes, target_encoding: str) -> bool:
         """Whether writing `text` back out as `target_encoding` really differs
         from the bytes we read.
@@ -368,37 +405,65 @@ class EPUBFixer:
             return None
         return content
 
+    _META_CHARSET = re.compile(
+        r'(<meta\b(?:[^>"\']|"[^"]*"|\'[^\']*\')*?\scharset\s*=\s*)'
+        r'("[^"]*"|\'[^\']*\'|[^\s/>]+)',
+        re.IGNORECASE,
+    )
+
     def _update_html_charset(self, content: str, target_encoding: str) -> str:
         charset = target_encoding.lower()
         if charset.startswith('utf-16'):
             charset = 'utf-16'
 
-        http_equiv_pattern = re.compile(
-            r'(<meta[^>]+http-equiv=["\']content-type["\'][^>]*content=["\'][^"\']*charset=)([^"\'>\s;]+)([^"\']*["\'][^>]*>)',
-            re.IGNORECASE
-        )
-        if http_equiv_pattern.search(content):
-            return http_equiv_pattern.sub(rf"\1{charset}\3", content, count=1)
+        content, found = self._update_content_type_charset(content, charset)
+        if found:
+            return content
 
-        meta_charset_pattern = re.compile(
-            r'(<meta\b(?:[^>"\']|"[^"]*"|\'[^\']*\')*?\scharset\s*=\s*)'
-            r'("[^"]*"|\'[^\']*\'|[^\s/>]+)',
-            re.IGNORECASE,
-        )
-        if meta_charset_pattern.search(content):
-            def replace_charset(match):
-                old_value = match.group(2)
-                quote = old_value[0] if old_value[0] in {'"', "'"} else ''
-                return match.group(1) + quote + charset + quote
-            return meta_charset_pattern.sub(replace_charset, content, count=1)
+        def replace_charset(match):
+            old_value = match.group(2)
+            quote = old_value[0] if old_value[0] in {'"', "'"} else ''
+            return match.group(1) + quote + charset + quote
+        return self._META_CHARSET.sub(replace_charset, content, count=1)
 
-        head_pattern = re.compile(r'<head[^>]*>', re.IGNORECASE)
-        match = head_pattern.search(content)
-        if match:
-            insert_at = match.end()
-            return content[:insert_at] + f"\n    <meta charset=\"{charset}\"/>" + content[insert_at:]
+    def _declares_html_charset(self, content: str) -> bool:
+        return bool(self._META_CHARSET.search(content)
+                    or self._update_content_type_charset(content, 'utf-8')[1])
 
-        return f"<meta charset=\"{charset}\"/>\n" + content
+    @staticmethod
+    def _update_content_type_charset(content: str, charset: str) -> Tuple[str, bool]:
+        """Point Content-Type meta tags at `charset`, whatever order their
+        attributes come in. Also says whether one naming a charset was found."""
+        found = False
+
+        def update_tag(match):
+            nonlocal found
+            tag = match.group(0)
+            if not re.search(r'\shttp-equiv\s*=\s*["\']?\s*content-type\b', tag, re.IGNORECASE):
+                return tag
+            updated, count = re.subn(
+                r'(\scontent\s*=\s*(?:"[^"]*?|\'[^\']*?)\bcharset\s*=\s*)[^"\'>\s;]+',
+                lambda value: value.group(1) + charset, tag, count=1, flags=re.IGNORECASE)
+            found = found or bool(count)
+            return updated
+
+        updated = re.sub(r'<meta\b(?:[^>"\']|"[^"]*"|\'[^\']*\')*>', update_tag, content,
+                         flags=re.IGNORECASE)
+        return updated, found
+
+    def _remove_misplaced_charset_meta(self, content: str) -> str:
+        """Take back the charset tag earlier versions of this fixer added where
+        it does not belong (#3018): in front of the whole document, which stops
+        the chapter from parsing, and beside a Content-Type tag that already
+        named the charset. Only the exact text those versions wrote is removed."""
+        content = re.sub(
+            r'\A(?:<meta charset="[\w.-]+"/>\n)+(?=\s*<(?:\?xml\b|!DOCTYPE\b|!--|html\b))', '',
+            content, flags=re.IGNORECASE)
+        added = re.compile(r'(<head[^>]*>)\n    <meta charset="([\w.-]+)"/>', re.IGNORECASE)
+        match = added.search(content)
+        if match and self._update_content_type_charset(content, match.group(2))[1]:
+            content = content[:match.end(1)] + content[match.end():]
+        return content
 
     def _extract_book_info_from_path(self, file_path: str) -> tuple[int | None, str]:
         """Extract book ID and format from file path.
@@ -459,10 +524,10 @@ class EPUBFixer:
                 # Fail closed: if the flag can't be read, don't risk writes.
                 return
 
-            from cps.progress_syncing.checksums import calculate_koreader_partial_md5, store_checksum, CHECKSUM_VERSION
+            from cps.progress_syncing.checksums.manager import file_checksums, store_checksum, CHECKSUM_VERSION
 
             # Calculate new checksum
-            checksum = calculate_koreader_partial_md5(file_path)
+            checksum, fingerprint = file_checksums(file_path, file_format)
             if not checksum:
                 print_and_log(f"[cwa-kindle-epub-fixer] Warning: Failed to calculate checksum for {file_path}", log=self.manually_triggered)
                 return
@@ -479,6 +544,7 @@ class EPUBFixer:
                     book_format=file_format,
                     checksum=checksum,
                     version=CHECKSUM_VERSION,
+                    text_fingerprint=fingerprint,
                     db_connection=con
                 )
 
@@ -586,14 +652,22 @@ class EPUBFixer:
                     )
 
             if ext in ['html', 'htm']:
+                repaired = self._remove_misplaced_charset_meta(content)
+                if repaired != content:
+                    self.fixed_problems.append(f"Removed a misplaced charset tag in {filename}")
+                    content = repaired
                 updated = self._update_html_charset(content, declared_encoding)
                 if updated != content:
                     self.fixed_problems.append(f"Updated HTML charset in {filename} to {declared_encoding}")
                 self.files[filename] = updated
                 content = updated
                 # XHTML can use an HTML suffix. When its XML declaration is
-                # present it must agree with the bytes we emit, too.
-                if not xml_decl_pattern.match(content):
+                # present it must agree with the bytes we emit, too. A chapter
+                # that names its charset nowhere gets one as well, like an
+                # .xhtml chapter: it is valid in EPUB 2 and EPUB 3, where
+                # <meta charset> is valid only in EPUB 3 (#3018).
+                if (self._declares_html_charset(content)
+                        and not xml_decl_pattern.match(content)):
                     continue
 
             if ext not in ['html', 'htm', 'xhtml', 'xml', 'opf', 'ncx', 'svg']:
@@ -681,6 +755,44 @@ class EPUBFixer:
                 if src in content:
                     self.files[filename] = content.replace(src, target)
                     self.fixed_problems.append(f"Replaced link target {src} with {target} in file {filename}.")
+
+    def fix_missing_spine_files(self):
+        """Take chapters whose file isn't in the book out of the reading order.
+
+        Amazon refuses such a book with E999 (tried by a reader on 2026-12-09,
+        github.com/sjoblom/kindle-e999-study, file 12).
+        """
+        try:
+            container = minidom.parseString(self._get_text_content('META-INF/container.xml') or '')
+            opf_name = next(root.getAttribute('full-path') for root in container.getElementsByTagName('rootfile')
+                            if root.getAttribute('media-type') == 'application/oebps-package+xml')
+            content = self._get_text_content(opf_name)
+            package = minidom.parseString(content or '')
+        except (expat.ExpatError, StopIteration):
+            return
+        # A name that differs only in upper and lower case still has a file.
+        present = {name.lower() for name in self.entries}
+        missing = {}
+        for item in package.getElementsByTagNameNS('*', 'item'):
+            href = urlsplit(item.getAttribute('href'))
+            if href.scheme or href.netloc or not href.path:
+                continue
+            target = posixpath.normpath(posixpath.join(posixpath.dirname(opf_name), unquote(href.path)))
+            if target.lower() not in present:
+                missing[item.getAttribute('id')] = target
+        spine = [ref.getAttribute('idref') for ref in package.getElementsByTagNameNS('*', 'itemref')]
+        gone = [idref for idref in dict.fromkeys(spine) if idref in missing]
+        if not gone or len(gone) == len(set(spine)):
+            return
+        for idref in gone:
+            for tag, attribute in (('itemref', 'idref'), ('item', 'id')):
+                value = rf'{attribute}\s*=\s*(?P<quote>["\']){re.escape(escape(idref))}(?P=quote)'
+                content = re.sub(
+                    rf'<(?P<ns>(?:[\w.-]+:)?){tag}\s(?:[^<>]*?\s)?{value}[^<>]*?'
+                    rf'(?:/>|>\s*</(?P=ns){tag}\s*>)[ \t]*(?:\r?\n)?',
+                    '', content)
+            self.fixed_problems.append(f"Removed a missing chapter from the reading order: {missing[idref]}")
+        self.files[opf_name] = content
 
     def fix_book_language(self, default_language='en', epub_path=None):
         """Fix language field - preserves valid tags, only fixes truly invalid ones"""
@@ -1321,6 +1433,8 @@ class EPUBFixer:
         self.fix_container_xml()
         print_and_log("[cwa-kindle-epub-fixer] Checking UTF-8 encoding declaration...", log=self.manually_triggered)
         self.fix_encoding()
+        print_and_log("[cwa-kindle-epub-fixer] Checking that every chapter in the reading order is in the book...", log=self.manually_triggered)
+        self.fix_missing_spine_files()
         print_and_log("[cwa-kindle-epub-fixer] Checking language field tag is valid...", log=self.manually_triggered)
         self.fix_book_language(default_language, input_path)
         print_and_log("[cwa-kindle-epub-fixer] Checking for stray images...", log=self.manually_triggered)

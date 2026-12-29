@@ -106,11 +106,12 @@ def test_rate_limiting_is_a_refusal_not_an_empty_result(monkeypatch):
     assert refused.value.status == "rate_limited"
 
 
-def test_a_network_failure_is_an_empty_result(monkeypatch):
+def test_a_network_failure_is_not_an_empty_result(monkeypatch):
     def down(*_a, **_k):
         raise requests.ConnectionError("down")
     monkeypatch.setattr(wd.requests, "get", down)
-    assert wd.Wikidata().search("Dune Frank Herbert") == []
+    with pytest.raises(requests.ConnectionError):
+        wd.Wikidata().search("Dune Frank Herbert")
 
 
 @pytest.mark.parametrize("configured", [False, True])
@@ -196,6 +197,37 @@ def test_provider_settings_do_not_silently_enable_wikidata_for_ingest(monkeypatc
     assert provider["active"] is False
     assert provider["default_ingest_enabled"] is configured
 
+
+def test_provider_settings_show_goodreads_as_off_until_chosen(monkeypatch):
+    """The page saved what it showed, so showing it as on switched it on (#1695)."""
+    import inspect
+    from types import SimpleNamespace
+    from cps import app, search_metadata as search
+
+    monkeypatch.setattr(search, "cl", [SimpleNamespace(__id__="goodreads", __name__="Goodreads")])
+    monkeypatch.setattr(search, "current_user", SimpleNamespace(view_settings={}))
+    monkeypatch.setattr(search, "_get_global_provider_enabled_map", lambda: {})
+    monkeypatch.setattr(search, "_get_provider_hierarchy", lambda: ["ibdb"])
+    with app.test_request_context("/metadata/provider"):
+        (provider,) = inspect.unwrap(search.metadata_provider)().get_json()
+    assert provider["default_ingest_enabled"] is False
+
+
+
+def test_manual_search_offers_providers_in_the_saved_order(monkeypatch):
+    """The search screen listed them alphabetically whatever order was saved (#1695)."""
+    import inspect
+    from types import SimpleNamespace
+    from cps import app, search_metadata as search
+
+    monkeypatch.setattr(search, "cl", [SimpleNamespace(__id__=name.lower(), __name__=name)
+                                       for name in ("Amazon", "Google", "Kobo", "Zebra")])
+    monkeypatch.setattr(search, "current_user", SimpleNamespace(view_settings={}))
+    monkeypatch.setattr(search, "_get_global_provider_enabled_map", lambda: {})
+    monkeypatch.setattr(search, "_get_provider_hierarchy", lambda: ["zebra", "google"])
+    with app.test_request_context("/metadata/provider"):
+        listed = inspect.unwrap(search.metadata_provider)().get_json()
+    assert [provider["name"] for provider in listed] == ["Zebra", "Google", "Amazon", "Kobo"]
 
 
 def test_manual_search_accepts_the_babel_locale_object(monkeypatch):

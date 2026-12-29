@@ -14,6 +14,8 @@ import { BulkBar } from '../components/BulkBar';
 import { useRangeSelection } from '../lib/useRangeSelection';
 import { useLibraryRevision } from '../lib/libraryRevision';
 import { useAnnouncer } from '../lib/a11y/announcer';
+import { PageLayout } from '../components/PageLayout';
+import { PAGE_ICONS } from '../lib/pageIcons';
 import styles from './Table.module.css';
 
 // Column key -> the API sort tokens for ascending / descending.
@@ -21,7 +23,7 @@ interface Col { key: string; label: string; sortAsc?: string; sortDesc?: string;
 const COLUMNS: Col[] = [
   { key: 'title', label: 'Title', sortAsc: 'abc', sortDesc: 'zyx' },
   { key: 'authors', label: 'Authors', sortAsc: 'authaz', sortDesc: 'authza' },
-  { key: 'series', label: 'Series' },
+  { key: 'series', label: 'Series', sortAsc: 'seriesaz', sortDesc: 'seriesza' },
   // Tags has no server-side sort token, so it renders unsortable (#725).
   { key: 'tags', label: 'Tags' },
   { key: 'formats', label: 'Formats' },
@@ -238,10 +240,8 @@ function TableContents() {
   const visible = allColumns.filter((c) => !hidden.has(c.key));
 
   return (
-    <main className={`${styles.container} ${selecting && selected.size ? styles.bulkActive : ''}`}>
-      <div className={styles.header}>
-        <h1 className={styles.title}>{t('Table view')}</h1>
-        <span className={styles.count}>{total ? `${total}` : ''}</span>
+    <PageLayout width="full" title={t('Table view')} icon={PAGE_ICONS.table} count={total || undefined}
+      bulkBarOpen={selecting && selected.size > 0} actions={<>
         {me && !me.role.anonymous && <button ref={selectButton} type="button" className={styles.colBtn}
           aria-pressed={selecting} title={t('Select multiple')} disabled={bulkBusy}
           onClick={() => {
@@ -277,7 +277,7 @@ function TableContents() {
             </div>
           )}
         </div>
-      </div>
+      </>}>
       {selectAllError && <p className={styles.selectionError}>{selectAllError}</p>}
 
       {error ? (
@@ -335,7 +335,7 @@ function TableContents() {
                             row.id === b.id ? { ...row, title } : row))} />}
                         {c.key === 'authors' && formatAuthors(b.authors)}
                         {c.key === 'series' && (b.series ? `${b.series}${b.series_index ? ` #${b.series_index}` : ''}` : '—')}
-                        {c.key === 'tags' && ((b.tags || []).join(', ') || '—')}
+                        {c.key === 'tags' && (b.tags?.length ? <span className={styles.tags} title={b.tags.join(', ')}>{b.tags.join(', ')}</span> : '—')}
                         {c.key === 'formats' && (b.formats || []).join(', ')}
                         {c.key === 'date_added' && <time dateTime={b.date_added ?? undefined}>{formatLibraryDate(b.date_added)}</time>}
                         {c.key === 'last_modified' && <time dateTime={b.last_modified ?? undefined}>{formatLibraryDate(b.last_modified)}</time>}
@@ -365,7 +365,7 @@ function TableContents() {
           )}
         </>
       )}
-      {selecting && selected.size > 0 && <BulkBar ids={[...selected]}
+      {selecting && selected.size > 0 && <BulkBar ids={[...selected]} books={rows}
         personalLibrary={me?.library_mode === 'personal_library'} onClear={() => cancelSelection(true)}
         onRetryable={(failed) => setSelected(new Set(failed))}
         actionsDisabled={selectAllBusy} onBusyChange={setBulkBusy}
@@ -373,6 +373,6 @@ function TableContents() {
           setPage(1);
           setRefreshRevision((current) => current + 1);
         }} />}
-    </main>
+    </PageLayout>
   );
 }

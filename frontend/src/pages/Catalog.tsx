@@ -1,41 +1,48 @@
-import { useShelfDrag, useShelfDragSelection } from '../components/ShelfDrag';
+import { useShelfDragSelection } from '../components/ShelfDrag';
 import { readGuestCustomFields, readGuestCustomLabels, customFieldsForSave, GUEST_CUSTOM_FIELDS_KEY, GUEST_CUSTOM_LABELS_KEY } from '../lib/customColumnDisplay';
 import { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { Link, useSearch, useLocation } from 'wouter';
-import { ChevronLeft, SlidersHorizontal, ListChecks, Settings, RefreshCw, UploadCloud, LayoutGrid, List, Pencil, Check, X, Trash2, Merge } from 'lucide-react';
+import {
+  SlidersHorizontal, ListChecks, CircleCheck, CircleAlert, RefreshCw, UploadCloud, LayoutGrid,
+  List, Pencil, Check, X, Trash2, Merge,
+} from 'lucide-react';
 import { useIntersectionObserver } from '../lib/useIntersectionObserver';
 import { BookCard } from '../components/BookCard';
-import { BookCover } from '../components/BookCover';
-import { BookListExport } from '../components/BookListExport';
+import { BookListRow } from '../components/BookListRow';
 import { LibraryGroupingToggle } from '../components/LibraryGroupingToggle';
 import { SeriesGroupedBooks, ServerSeriesGroupedBooks } from '../components/SeriesGroupedBooks';
+import { useBookListView } from '../lib/useBookListView';
+import type { BookExportSource } from '../components/BookListExport';
+import { CardDisplayToggles, DensityChoice, PagingChoice, ViewSettingsMenu } from '../components/ViewSettingsMenu';
 import { BulkBar } from '../components/BulkBar';
 import { Spinner, SpinnerCentered } from '../components/Spinner';
 import { EmptyState } from '../components/EmptyState';
 import { DiscoverSource } from '../components/DiscoverSource';
 import { DiscoverSection } from '../components/DiscoverSection';
 import { VirtualizedGridRows } from '../components/VirtualizedGridRows';
-import { useUpdateCatalogCustomFields, useDiscoverSource, useBooks, useGroupedLibrary, useAdvancedSearch, useEntityList, ENTITY_PLURAL, useMe, useRenameTag, useDeleteTag, tagConflictOf, useMyLibraryRemovalImpact, useRemoveFromMyLibrary } from '../lib/queries';
+import { refreshLibraryViews, useUpdateCatalogCustomFields, useDiscoverSource, useBooks, useGroupedLibrary, useAdvancedSearch, useEntityList, ENTITY_PLURAL, useMe, useRenameTag, useDeleteTag, tagConflictOf, useMyLibraryRemovalImpact, useRemoveFromMyLibrary } from '../lib/queries';
 import type { TagConflict } from '../lib/queries';
 import type { EntityKind, ReadFilter, DiscoveryView } from '../lib/queries';
 import { apiPost, apiGet, ApiError, type Book, type AdvancedSearchParams, type GroupedLibraryEntry } from '../lib/api';
-import { formatAuthors } from '../lib/authors';
 import { saveCatalog, loadCatalog, useCatalogCoverSnapshot } from '../lib/scrollCache';
-import { useLibraryRevision } from '../lib/libraryRevision';
+import { completeImportFromCatalog } from '../lib/uploadImportStore';
+import { advanceLibraryRevision, useLibraryRevision } from '../lib/libraryRevision';
 import { useNamedPreference } from '../lib/useNamedPreference';
-import { usePersistentChoice } from '../lib/usePersistentChoice';
 import { usePersistentBool } from '../lib/usePersistentBool';
 import { useCatalogDensity } from '../lib/catalogDensity';
 import { useCatalogRowsPerLoad } from '../lib/catalogRowsPerLoad';
-import { useCardActionsHidden } from '../lib/useCardActionsHidden';
-import { useReadingTagsHidden } from '../lib/useReadingTagsHidden';
-import { useShelfBadgesHidden } from '../lib/useShelfBadgesHidden';
-import { useShelfDragHandlesHidden } from '../lib/useShelfDragHandlesHidden';
+import { pageCount, useCatalogPaging, useUrlPage } from '../lib/catalogPaging';
+import { Pager } from '../components/Pager';
+import { useCardDisplay } from '../lib/useCardDisplay';
+import { useStickyToolbar } from '../lib/useStickyToolbar';
+import { useMediaQuery } from '../lib/useMediaQuery';
 import { useT } from '../lib/i18n';
 import { useRangeSelection } from '../lib/useRangeSelection';
 import { useAnnouncer } from '../lib/a11y/announcer';
 import { measureCatalogColumnCount } from '../lib/catalogGridMeasurement';
+import { PageLayout } from '../components/PageLayout';
+import { PAGE_ICONS } from '../lib/pageIcons';
 import styles from './Catalog.module.css';
 import { advancedSearchHref } from '../lib/advancedSearchUrl';
 import { canUploadBooks } from '../lib/permissions';
@@ -51,6 +58,17 @@ const VIEW_OPTIONS: Record<DiscoveryView, { label: string }> = {
   favorites: { label: 'Favorites' },
   archived: { label: 'Archived' },
 };
+
+// Scroll only the filter row so restoring a choice preserves the page position.
+function revealFilter(button: HTMLButtonElement) {
+  const bar = button.parentElement;
+  if (!bar || bar.scrollWidth <= bar.clientWidth) return;
+  const start = bar.getBoundingClientRect().left + bar.clientLeft;
+  const { left, right } = button.getBoundingClientRect();
+  if (left < start || right > start + bar.clientWidth) {
+    bar.scrollLeft += (left + right - bar.clientWidth) / 2 - start;
+  }
+}
 
 const READ_FILTERS: { label: string; value: ReadFilter }[] = [
   { label: 'All', value: 'all' },
@@ -112,12 +130,6 @@ const KIND_PLURAL_OPTIONS: Record<EntityKind, { label: string }> = {
   rating: { label: 'Ratings' },
   format: { label: 'Formats' },
 };
-
-const DENSITY_OPTIONS = [
-  { value: 'comfortable', label: 'Comfortable' },
-  { value: 'compact', label: 'Compact' },
-  { value: 'dense', label: 'Dense' },
-] as const;
 
 interface CatalogProps {
   /** A configured synthetic built-in tag group; never an editable tag ID. */
@@ -188,68 +200,57 @@ const LIBRARY_REFRESH_MAX_MS = 120000;
 
 function useLibraryRefresh() {
   const qc = useQueryClient();
-  const [isRefreshing, setRefreshing] = useState(false);
-  const [message, setMessage] = useState('');
-  const [error, setError] = useState(false);
-  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const deadlineRef = useRef(0);
-  const inFlightRef = useRef(false);
+  const [state, setState] = useState<'idle' | 'pending' | 'success' | 'busy' | 'error' | 'timeout'>('idle');
+  const refresh = () => setState('pending');
 
-  const stop = useCallback(() => {
-    if (timerRef.current !== null) {
-      clearInterval(timerRef.current);
-      timerRef.current = null;
+  useEffect(() => {
+    if (state === 'idle') return;
+    if (state !== 'pending') {
+      const timer = setTimeout(() => setState('idle'), 3000);
+      return () => clearTimeout(timer);
     }
-  }, []);
 
-  const refresh = useCallback(async () => {
-    setRefreshing(true);
-    setError(false);
-    setMessage('');
-    try {
-      const data = await apiPost<{ message: string }>('/cwa-library-refresh');
-      setMessage(data.message ?? '');
-      deadlineRef.current = Date.now() + LIBRARY_REFRESH_MAX_MS;
-      // Guard against a double-click leaving two intervals running.
-      stop();
-      timerRef.current = setInterval(async () => {
-        if (inFlightRef.current) return; // skip overlapping polls
-        if (Date.now() >= deadlineRef.current) {
-          stop();
-          setRefreshing(false);
+    const controller = new AbortController();
+    const { signal } = controller;
+    let pollTimer: ReturnType<typeof setTimeout>;
+    const deadline = setTimeout(() => setState('timeout'), LIBRARY_REFRESH_MAX_MS);
+
+    async function poll() {
+      try {
+        const res = await apiGet<{ messages: string[]; status?: 'success' | 'busy' | 'error' }>(
+          '/cwa-library-refresh/messages', { signal },
+        );
+        if (signal.aborted) return;
+        if (res.messages.length) {
+          setState(res.status ?? 'success');
+          // New arrivals can shift every page, even after a partial scan.
+          void refreshLibraryViews(qc);
           return;
         }
-        inFlightRef.current = true;
-        try {
-          const res = await apiGet<{ messages: string[] }>('/cwa-library-refresh/messages');
-          if (res.messages && res.messages.length > 0) {
-            stop();
-            setMessage(res.messages.join('  '));
-            setRefreshing(false);
-            // Newly scanned books / metadata should now appear in the catalog.
-            void qc.invalidateQueries({ queryKey: ['books'] });
-            void qc.invalidateQueries({ queryKey: ['discover-strip'] });
-            void qc.invalidateQueries({ queryKey: ['about'] });
-          }
-        } catch {
-          // A transient poll failure is rare (the endpoint is an in-memory read);
-          // keep polling until the deadline rather than aborting the scan.
-        } finally {
-          inFlightRef.current = false;
-        }
-      }, LIBRARY_REFRESH_POLL_MS);
-    } catch (err) {
-      stop();
-      setRefreshing(false);
-      setError(true);
-      setMessage(err instanceof Error ? err.message : '');
+      } catch {
+        // Retry transient poll errors until the deadline.
+      }
+      if (!signal.aborted) pollTimer = setTimeout(poll, LIBRARY_REFRESH_POLL_MS);
     }
-  }, [qc, stop]);
 
-  // Clean up the poll interval if the catalog unmounts mid-scan.
-  useEffect(() => () => stop(), [stop]);
+    void apiPost('/cwa-library-refresh', undefined, { signal }).then(() => {
+      if (!signal.aborted) pollTimer = setTimeout(poll, LIBRARY_REFRESH_POLL_MS);
+    }).catch(() => {
+      if (!signal.aborted) setState('error');
+    });
+    return () => {
+      controller.abort();
+      clearTimeout(deadline);
+      clearTimeout(pollTimer);
+    };
+  }, [state, qc]);
 
-  return { isRefreshing, message, error, refresh };
+  const t = useT();
+  const message = state === 'success' ? t('Library refreshed')
+    : state === 'busy' ? t('Library refresh already in progress')
+    : state === 'timeout' ? t('Library refresh timed out')
+    : state === 'error' ? t('Library refresh failed') : '';
+  return { isRefreshing: state === 'pending', success: state === 'success', message, refresh };
 }
 
 export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: CatalogProps) {
@@ -261,6 +262,7 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
   const t = useT();
   const announce = useAnnouncer();
   const libraryRefresh = useLibraryRefresh();
+  const qc = useQueryClient();
   const filtered = !!entityKind;
   const isView = !!view;
   // "Show all books" — a per-visit escape from the saved default view. A standing
@@ -281,7 +283,10 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
   // Series views expose two extra series-order options and default to ascending
   // series order so the list reads 1, 2, 3… instead of newest-first (#573).
   const readerSorts = SORT_OPTIONS.filter(option => !option.value.startsWith('rating') || (me && !me.role.anonymous));
-  const sortOptions = isSeries ? [...SERIES_SORT_OPTIONS, ...readerSorts] : readerSorts;
+  // Inside one series every book shares its name, so sorting by it says nothing.
+  const sortOptions = isSeries
+    ? [...SERIES_SORT_OPTIONS, ...readerSorts.filter((option) => !['seriesaz', 'seriesza'].includes(option.value))]
+    : readerSorts;
   // Library-only controls (search box, advanced link, read-status filter) are
   // hidden for both entity-scoped and discovery views.
   const hideLibraryControls = filtered || isView || tagPath !== undefined;
@@ -300,15 +305,27 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
   // (Greptile #593). Entity/discovery views carry no ?q, so any snapshot applies.
   const urlQAtMount = new URLSearchParams(
     typeof window !== 'undefined' ? window.location.search : '').get('q') || '';
+  // Pages instead of endless scrolling (#1625). Discover is one random sample.
+  const [paging, setPaging] = useCatalogPaging();
+  const paged = paging === 'pages' && view !== 'discover';
+  const [urlPage, setUrlPage] = useUrlPage();
   const rawSnap = loadCatalog(restoreKey);
   const snapRef = useRef(
-    (filtered || tagPath !== undefined || isView || (rawSnap?.search ?? '') === urlQAtMount) ? rawSnap : undefined);
+    (filtered || tagPath !== undefined || isView || (rawSnap?.search ?? '') === urlQAtMount)
+    // The books of one page can't stand in for another, nor for a scrolled list.
+    && !!rawSnap?.paged === paged && (!paged || rawSnap?.page === urlPage) ? rawSnap : undefined);
   const snap = snapRef.current;
   // True only for this first restored mount — used to stop the reset/urlQ effects
   // from clobbering the rehydrated page/filters before the user does anything.
   const restoringRef = useRef(!!snap);
 
-  const [page, setPage] = useState(() => snap?.page ?? 1);
+  const [scrolledPage, setScrolledPage] = useState(() => (paged ? 1 : snap?.page ?? 1));
+  // In pages mode the address is the only record of the page.
+  const page = paged ? urlPage : scrolledPage;
+  const firstPage = useCallback(() => {
+    setScrolledPage(1);
+    setUrlPage(1, { replace: true });
+  }, [setUrlPage]);
   const [allBooks, setAllBooks] = useState<Book[]>(() => snap?.books ?? []);
   const [groupedEntries, setGroupedEntries] = useState<GroupedLibraryEntry[]>([]);
   const groupedAccKeyRef = useRef('');
@@ -323,7 +340,7 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
       // The follow-up cover read failed. Rebuild this affected view rather
       // than restoring a cover we know was changed but cannot reconcile.
       setAllBooks([]);
-      setPage(1);
+      setScrolledPage(1);
       setCoverResetRevision((revision) => revision + 1);
       return;
     }
@@ -341,6 +358,24 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
     (snap?.readFilter as ReadFilter)
     ?? (isPlainLibrary ? readStoredChoice(LIBRARY_READ_FILTER_KEY, LIBRARY_READ_FILTER_VALUES) : undefined)
     ?? 'all');
+
+  // Recheck the active choice after translation or rotation.
+  const activeFilterRef = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    const button = activeFilterRef.current;
+    const bar = button?.parentElement;
+    if (!button || !bar) return;
+    // A keyboard user can be exploring a different choice during a resize.
+    const reveal = () => revealFilter(bar.querySelector<HTMLButtonElement>('button:focus-visible') ?? button);
+    reveal();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', reveal);
+      return () => window.removeEventListener('resize', reveal);
+    }
+    const observer = new ResizeObserver(reveal);
+    observer.observe(bar);
+    return () => observer.disconnect();
+  }, [readFilter, isView, t]);
 
   // Persist the Library view's sort + read filter so a full reload restores them (#640).
   // Scoped to the plain library — entity/discovery views must not overwrite the key.
@@ -401,24 +436,10 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
     'show_hidden_books', 'cwng_show_hidden_books_v1', false,
     { onError: catalogPreferenceError },
   );
-  // #1054: let a user drop the per-card Read/edit row to calm the grid down.
-  const [cardActionsHidden, setCardActionsHidden, cardActionsPreferenceSaving]
-    = useCardActionsHidden({ onError: catalogPreferenceError });
-  const [readingTagsHidden, setReadingTagsHidden, readingTagsPreferenceSaving]
-    = useReadingTagsHidden({ onError: catalogPreferenceError });
-  // #1254: shelf tags on covers, shared with the classic grid's toggle.
-  const [shelfBadgesHidden, setShelfBadgesHidden, shelfBadgesPreferenceSaving]
-    = useShelfBadgesHidden({ onError: catalogPreferenceError });
-  // #2475: the grip on each card, for people who drag the card itself.
-  const [shelfDragHandlesHidden, setShelfDragHandlesHidden, shelfDragHandlesPreferenceSaving]
-    = useShelfDragHandlesHidden({ onError: catalogPreferenceError });
-  const shelfDragAvailable = !!useShelfDrag()?.available;
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  // An export started from the menu is cancelled if the menu unmounts it.
-  const exportPending = useRef(false);
-  const setExportPending = useCallback((pending: boolean) => { exportPending.current = pending; }, []);
-  const settingsMenuRef = useRef<HTMLDivElement>(null);
-  const settingsTriggerRef = useRef<HTMLButtonElement>(null);
+  // Read/edit row (#1054), reading tags and shelf tags (#1254) on the cards.
+  const cardDisplay = useCardDisplay();
+  const isPhone = useMediaQuery('(max-width: 600px)');
+  const { markerRef: toolbarMarkerRef, toolbarRef, listRef: listStartRef, scrollToListStart, keepPlace } = useStickyToolbar();
   // `null` means show every administrator-enabled field. Signed-in readers
   // follow their account; guest choices remain local to this browser.
   const customFieldOwner = me && !me.role?.anonymous ? me.id : 'guest';
@@ -440,6 +461,14 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
     }
   }, [customFieldOwner, me?.catalog?.custom_field_ids, me?.catalog?.custom_field_labels,
       updateCatalogCustomFields.isPending]);
+  const { view: listView, setView: setListView, defaultView, setDefaultView } = useBookListView(
+    entityKind ?? (tagPath !== undefined ? 'tag' : view ?? 'library'));
+  const usesGrid = listView === 'grid';
+  // Series grouping is a grid presentation of My Library. The list view and
+  // multi-select always work on the flat books.
+  const [groupBySeries, setGroupBySeries] = usePersistentBool('cwng:library-group-by-series-v1', true);
+  const isGroupedLibrary = isMyLibrary && groupBySeries && usesGrid && !selecting;
+  const useServerGrouped = isGroupedLibrary && !filterActive;
   const [density, setDensity] = useCatalogDensity();
   const [rowsChoice, setRowsChoice] = useCatalogRowsPerLoad();
   const rowsPerLoad = Number(rowsChoice);
@@ -468,7 +497,9 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
   // Rows per load or density releases it. A view restored on Back keeps the size
   // its pages were loaded at, so its resetKey still matches and the list survives
   // even when the scrollbar now costs a column.
-  const livePerPage = rowsPerLoad * columnCount;
+  // A list row is short and shows one book, so a list loads a full page at least.
+  const livePerPage = usesGrid
+    ? rowsPerLoad * columnCount : Math.max(rowsPerLoad * columnCount, fallbackPerPage);
   const layoutChoice = `${density}|${rowsChoice}`;
   const restoredPerPage = snap?.perPage && snap.layoutChoice === layoutChoice && snap.page > 1
     ? snap.perPage : null;
@@ -478,6 +509,14 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
   if (layoutChoiceRef.current !== layoutChoice) {
     layoutChoiceRef.current = layoutChoice;
     perPageSettledRef.current = false;
+  }
+  // The grid loads its second page before anyone scrolls, and that must not leave
+  // the list loading in grid-sized steps. Further down, switching keeps the size,
+  // because a new one would send the reader back to the top.
+  const gridShown = useRef(usesGrid);
+  if (gridShown.current !== usesGrid) {
+    gridShown.current = usesGrid;
+    if (window.scrollY < window.innerHeight / 2) perPageSettledRef.current = false;
   }
   // A library-scope or Discover-source change requests page 1 in this same render
   // (requestPage below), before setPage(1) lands, so it takes the live size now
@@ -490,11 +529,7 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
     perPageRef.current = livePerPage;
   }
   if (gridMeasured) perPageSettledRef.current = true;
-  const perPage = perPageRef.current;
-  const [seriesPresentation, setSeriesPresentation] = usePersistentChoice(
-    'cwng:series-presentation-v1', ['grid', 'list'] as const, 'grid');
-  const [groupBySeries, setGroupBySeries] = usePersistentBool('cwng:library-group-by-series-v1', true);
-  const settingsRef = useRef<HTMLDivElement>(null);
+  const perPage = paged ? fallbackPerPage : perPageRef.current;
   const measureGridRef = useRef<() => void>(() => {});
 
   useEffect(() => {
@@ -505,6 +540,9 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
     const measure = () => {
       const style = getComputedStyle(gridNode);
       const bounds = gridNode.getBoundingClientRect();
+      setGridTop(bounds.top + window.scrollY);
+      // A list has no columns to count, only a place on the page.
+      if (!usesGrid) return;
       const nextColumnCount = measureCatalogColumnCount({
         gridTemplateColumns: style.gridTemplateColumns,
         gridWidth: bounds.width,
@@ -518,7 +556,6 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
         setColumnCount(nextColumnCount);
         setGridMeasured(true);
       }
-      setGridTop(bounds.top + window.scrollY);
     };
     measureGridRef.current = measure;
     const scheduleMeasure = () => {
@@ -558,7 +595,7 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
       cancelAnimationFrame(frame);
       if (measureGridRef.current === measure) measureGridRef.current = () => {};
     };
-  }, [catalogNode, gridNode, density]);
+  }, [catalogNode, gridNode, density, usesGrid]);
 
   // Fail-open. The measurement needs the grid element to exist, and a first
   // attempt at this gate deadlocked: no data -> no grid -> no observer -> no
@@ -578,6 +615,7 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
     return () => clearTimeout(timer);
   }, [gridMeasured]);
 
+  const accTotalRef = useRef(snap?.total);
   const accKeyRef = useRef<string>(snap?.resetKey ?? '');
 
   // Resolve the entity's display name (for the heading) from its browse list —
@@ -602,141 +640,43 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
     setSearch(urlQ);
   }, [urlQ, filtered, isView, tagPath]);
 
-  // Close the settings menu on outside-click / Escape.
-  useEffect(() => {
-    if (!settingsOpen) return;
-    const onDoc = (e: MouseEvent) => {
-      if (settingsRef.current && !settingsRef.current.contains(e.target as Node)) {
-        if (exportPending.current) return;
-        const focused = document.activeElement;
-        if (focused instanceof HTMLElement && settingsMenuRef.current?.contains(focused)) focused.blur();
-        setSettingsOpen(false);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !exportPending.current) {
-        const focusInside = settingsMenuRef.current?.contains(document.activeElement);
-        setSettingsOpen(false);
-        if (focusInside) settingsTriggerRef.current?.focus();
-      }
-    };
-    document.addEventListener('mousedown', onDoc);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('mousedown', onDoc);
-      document.removeEventListener('keydown', onKey);
-    };
-  }, [settingsOpen]);
-
-  // The toolbar can wrap to very different heights across desktop and mobile.
-  // Measure the space below the actual anchor so adding a preference never
-  // strands the last controls beyond the viewport; native focus then scrolls
-  // the menu itself to the selected option.
-  useLayoutEffect(() => {
-    if (!settingsOpen) return;
-    let active = true;
-    const constrainMenu = () => {
-      if (!active) return;
-      const menu = settingsMenuRef.current;
-      if (!menu) return;
-      // The toolbar can wrap at desktop widths too. A gear on the left
-      // cannot right-align a wider menu without putting its inputs offscreen.
-      // The mobile containing block is the toolbar; respect either anchor.
-      const parent = menu.offsetParent;
-      if (parent instanceof HTMLElement) {
-        const right = parent.getBoundingClientRect().right;
-        const left = Math.max(8, Math.min(right - menu.offsetWidth,
-          window.innerWidth - menu.offsetWidth - 8));
-        menu.style.right = `${right - left - menu.offsetWidth}px`;
-      }
-      const available = window.innerHeight - menu.getBoundingClientRect().top - 12;
-      menu.style.maxHeight = `${Math.max(60, available)}px`;
-    };
-    constrainMenu();
-    // An observer delivery must not resize what it observes. Clamping the
-    // height can add a classic scrollbar that widens the max-content menu, and
-    // WebKit on Linux/Windows then reports a ResizeObserver loop (#2475 CI).
-    // The synchronous call above still positions the first paint.
-    let frame = 0;
-    const scheduleConstrain = () => {
-      if (frame) return;
-      frame = requestAnimationFrame(() => { frame = 0; constrainMenu(); });
-    };
-    const toolbar = settingsMenuRef.current?.closest<HTMLElement>(`.${styles.toolbar}`);
-    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(scheduleConstrain);
-    const observedItems = new Set<Element>();
-    const observeItems = () => {
-      if (!toolbar || !active) return;
-      for (const item of observedItems) {
-        if (item.parentElement !== toolbar) {
-          observer?.unobserve(item);
-          observedItems.delete(item);
-        }
-      }
-      for (const item of toolbar.children) {
-        if (!observedItems.has(item)) {
-          observer?.observe(item);
-          observedItems.add(item);
-        }
-      }
-      constrainMenu();
-    };
-    if (settingsMenuRef.current) observer?.observe(settingsMenuRef.current);
-    if (toolbar) observer?.observe(toolbar);
-    observeItems();
-    // Select mode inserts a control after the menu has opened. Its later
-    // loading-label size changes must be observed too, without a resize.
-    const mutations = typeof MutationObserver === 'undefined' ? null : new MutationObserver(observeItems);
-    if (toolbar) mutations?.observe(toolbar, { childList: true });
-    void document.fonts?.ready.then(constrainMenu);
-    document.fonts?.addEventListener('loadingdone', constrainMenu);
-    window.addEventListener('resize', constrainMenu);
-    // Native focus can scroll the page while this panel stays open. Its
-    // available viewport space must follow the moved anchor too.
-    window.addEventListener('scroll', constrainMenu, { passive: true });
-    return () => {
-      active = false;
-      cancelAnimationFrame(frame);
-      observer?.disconnect();
-      mutations?.disconnect();
-      document.fonts?.removeEventListener('loadingdone', constrainMenu);
-      window.removeEventListener('resize', constrainMenu);
-      window.removeEventListener('scroll', constrainMenu);
-    };
-  }, [settingsOpen, t, canUpload]);
 
   // The saved default view is part of the filter identity: turning it on/off (or
   // saving a different one) changes which books belong here, so the accumulator
   // must reset rather than append the new set onto the old (#928).
   const resetKey = [search, sort, readFilter, entityKind ?? '', entityId ?? '', view ?? '', encodeURIComponent(tagPath ?? ''), perPage, showHidden,
-    filterActive ? JSON.stringify(defaultFilter) : '', libraryScope, discoverIdentity, isMyLibrary && groupBySeries && !selecting && !filterActive ? 'grouped' : 'flat'].join('|');
-  const [pagingKey, setPagingKey] = useState(resetKey);
+    filterActive ? JSON.stringify(defaultFilter) : '', libraryScope, discoverIdentity, paged, useServerGrouped ? 'grouped' : 'flat'].join('|');
+  // What a page number counts in. An import or an edit refreshes a numbered page
+  // where it is; a scrolled list has to start over, because its pages shift.
+  const listKey = paged ? resetKey.replace(libraryScope, '') : resetKey;
+  const [pagingKey, setPagingKey] = useState(listKey);
 
   useLayoutEffect(() => {
     if (!changedDiscover) return;
     previousDiscoverIdentity.current = discoverIdentity;
     // A different source is a new bulk-action scope, even while selection mode stays on.
     setSelected(new Set());
-    setPage(1); setAllBooks([]); accKeyRef.current = '';
+    setScrolledPage(1); setAllBooks([]); accKeyRef.current = '';
   }, [changedDiscover, discoverIdentity]);
   // Reset the request in this render. A later page cached under the new sort
   // or filter could otherwise reach the accumulator ahead of page 1.
-  const requestPage = changedLibrary || changedDiscover || pagingKey !== resetKey ? 1 : page;
+  const requestPage = (changedLibrary && !paged) || changedDiscover || pagingKey !== listKey ? 1 : page;
   useEffect(() => {
     if (!changedLibrary) return;
     previousLibraryScope.current = libraryScope;
-    setPage(1);
+    if (paged) return;
+    setScrolledPage(1);
     setAllBooks([]);
     accKeyRef.current = '';
-  }, [changedLibrary, libraryScope]);
+  }, [changedLibrary, libraryScope, paged]);
 
   // Any filter change resets paging to the first page — except on the first
   // restored mount, where the rehydrated page must survive (#578).
   useEffect(() => {
-    if (pagingKey === resetKey) return;
-    setPagingKey(resetKey);
-    setPage(1);
-  }, [pagingKey, resetKey]);
+    if (pagingKey === listKey) return;
+    setPagingKey(listKey);
+    firstPage();
+  }, [pagingKey, listKey, firstPage]);
 
   // Clear the restoring flag after the initial URL sync effect.
   useEffect(() => {
@@ -751,8 +691,11 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
   // or has to let the view rebuild (#1169). Computed here because this is where
   // the knowledge lives.
   const membershipFiltered = !!search || !!entityKind || tagPath !== undefined || !!view || filterActive;
-  const persistRef = useRef({ page, books: allBooks, resetKey: accKeyRef.current, search, searchInput, sort, readFilter, membershipFiltered, perPage, layoutChoice });
-  persistRef.current = { page, books: allBooks, resetKey: accKeyRef.current, search, searchInput, sort, readFilter, membershipFiltered, perPage, layoutChoice };
+  // Grouped entries are not part of the snapshot, so a scrolled grouped list has
+  // to start from its first page again instead of showing only its last one.
+  const snapshotPage = useServerGrouped && !paged ? 1 : page;
+  const persistRef = useRef({ page: snapshotPage, books: allBooks, resetKey: accKeyRef.current, search, searchInput, sort, readFilter, membershipFiltered, perPage, layoutChoice, paged });
+  persistRef.current = { page: snapshotPage, books: allBooks, resetKey: accKeyRef.current, search, searchInput, sort, readFilter, membershipFiltered, perPage, layoutChoice, paged };
 
   // Track the live scroll offset in a ref. Reading window.scrollY in the unmount
   // cleanup is too late: by then the catalog has been swapped for the (shorter)
@@ -773,7 +716,7 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
   useEffect(() => {
     return () => {
       const s = persistRef.current;
-      saveCatalog(restoreKey, { ...s, scrollY: lastScrollYRef.current });
+      saveCatalog(restoreKey, { ...s, total: accTotalRef.current, scrollY: lastScrollYRef.current });
     };
   }, [restoreKey]);
 
@@ -798,14 +741,8 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // A series shown as a list renders no grid, so there is nothing to measure and
-  // nothing to wait for — it queries at the guessed size as before. Mirrors the
-  // presentation condition on the list branch below; multi-select turns the grid
-  // back on, which is why it belongs here too.
-  const usesGrid = !(isSeries && seriesPresentation === 'list' && !selecting);
-  const isGroupedLibrary = isMyLibrary && groupBySeries && !selecting;
-  const useServerGrouped = isGroupedLibrary && !filterActive;
-  const gridReady = gridMeasured || !usesGrid;
+  // A list has no columns to measure, so it doesn't wait for them.
+  const gridReady = gridMeasured || !usesGrid || paged;
 
   // All hooks are always called (hook order is fixed); exactly one is enabled.
   const booksQuery = useBooks({
@@ -887,6 +824,19 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
     saveCustomFields(ids, next);
   };
 
+  // Discover draws a new random sample when a layout change requests a
+  // different page size. Bulk actions must only target the current sample.
+  useLayoutEffect(() => {
+    if (view !== 'discover' || !selected.size) return;
+    if (error) {
+      setSelected(new Set());
+      return;
+    }
+    const visibleIds = new Set(allBooks.map(book => book.id));
+    const remaining = [...selected].filter(id => visibleIds.has(id));
+    if (remaining.length !== selected.size) setSelected(new Set(remaining));
+  }, [view, allBooks, selected, error]);
+
   // A saved custom sort can be removed by an administrator. Trust the server's
   // effective value so the controlled select never retains an absent option.
   useEffect(() => {
@@ -901,28 +851,61 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
   // path, leaving stale cards behind a corrected count.
   useEffect(() => {
     if (useServerGrouped || !data || isPlaceholderData) return;
-    if (resetKey !== accKeyRef.current) {
+    const previousTotal = accTotalRef.current;
+    // Only a fresh, unfiltered library count is equivalent to the upload
+    // probe. Finish the watch here if Back saw the whole batch first (#2353),
+    // or its next poll would discard the newly loaded pages a second time.
+    if (resetKey === accKeyRef.current && previousTotal !== undefined && data.total > previousTotal
+        && !membershipFiltered && readFilter === 'all' && !showHidden
+        && booksQuery.isFetchedAfterMount && completeImportFromCatalog(data.total)) {
+      void refreshLibraryViews(qc);
+      return;
+    }
+    if (paged || resetKey !== accKeyRef.current) {
       setAllBooks(data.items);
       accKeyRef.current = resetKey;
+    } else if (isPlainLibrary && requestPage === 1) {
+      // A revalidated first page already contains the complete sorted prefix.
+      setAllBooks(data.items);
+    } else if (isPlainLibrary && previousTotal !== undefined && data.total > previousTotal) {
+      // A restored page can see an import before the upload watcher (#2353).
+      // Even if every ID on this page is familiar, earlier boundaries can
+      // have shifted. Restart without reusing cached pages from the old list.
+      advanceLibraryRevision();
+      return;
     } else {
       setAllBooks((prev) => dedupAppend(prev, data.items));
     }
+    accTotalRef.current = data.total;
   // A successful idempotent bulk action can refetch byte-identical data.
   // React Query keeps that object identity, but the cleared accumulator still
   // needs to consume the newly confirmed result.
-  }, [useServerGrouped, data, dataUpdatedAt, isPlaceholderData, resetKey, coverResetRevision]);
+  }, [useServerGrouped, data, dataUpdatedAt, isPlaceholderData, resetKey, coverResetRevision, isPlainLibrary, requestPage, paged,
+    membershipFiltered, readFilter, showHidden, booksQuery.isFetchedAfterMount, qc]);
 
   useEffect(() => {
     if (!useServerGrouped || !groupedQuery.data || groupedQuery.isPlaceholderData) return;
-    if (resetKey !== groupedAccKeyRef.current) {
+    if (paged || resetKey !== groupedAccKeyRef.current) {
       setGroupedEntries(groupedQuery.data.entries);
       groupedAccKeyRef.current = resetKey;
     } else {
       setGroupedEntries((prev) => dedupAppendGrouped(prev, groupedQuery.data!.entries));
     }
-  }, [useServerGrouped, groupedQuery.data, groupedQuery.dataUpdatedAt, groupedQuery.isPlaceholderData, resetKey, coverResetRevision]);
+  }, [useServerGrouped, groupedQuery.data, groupedQuery.dataUpdatedAt, groupedQuery.isPlaceholderData, resetKey, coverResetRevision, paged]);
 
   const total = useServerGrouped ? (groupedQuery.data?.total_books ?? 0) : (data?.total ?? 0);
+  // A page holds entries, and a whole series is one entry.
+  const totalEntries = activeData?.total ?? 0;
+  const pages = pageCount(totalEntries, perPage);
+  // The books that made up the last page are gone, or the bookmark is old.
+  useEffect(() => {
+    if (paged && activeData && !activeIsPlaceholderData && totalEntries > 0 && page > pages) setUrlPage(pages, { replace: true });
+  }, [paged, activeData, activeIsPlaceholderData, totalEntries, page, pages, setUrlPage]);
+  const turnPage = (next: number) => {
+    setUrlPage(next);
+    scrollToListStart();
+    announce(t('Page {page} of {pages}', { page: next, pages }));
+  };
 
   useLayoutEffect(() => {
     selectAllRequest.current += 1;
@@ -976,10 +959,9 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
       if (requestId === selectAllRequest.current) setSelectAllBusy(false);
     }
   };
-  const hasMore = useServerGrouped
-    ? groupedEntries.length < (groupedQuery.data?.total ?? 0)
-    : allBooks.length < total;
-  const hasItems = useServerGrouped ? groupedEntries.length > 0 : allBooks.length > 0;
+  const shownEntries = useServerGrouped ? groupedEntries.length : allBooks.length;
+  const hasItems = shownEntries > 0;
+  const hasMore = !paged && shownEntries < totalEntries;
   // A disabled query is not "loading" as far as react-query is concerned, so the
   // pre-measurement render has to be treated as first load explicitly. Without
   // this it falls through to the empty state and flashes "No books here" before
@@ -989,7 +971,7 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
   // The observer is a convenience, not the only way to reach another page:
   // this same guarded action also backs the keyboard/AT-visible Load more button.
   const loadMore = useCallback(() => {
-    if (hasMore && !activeIsFetching) setPage((p) => p + 1);
+    if (hasMore && !activeIsFetching) setScrolledPage((p) => p + 1);
   }, [hasMore, activeIsFetching]);
 
   const sentinelRef = useIntersectionObserver({
@@ -1081,7 +1063,7 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
   const countLabel = total > 0
     ? search && !filtered
       ? t('{count} results for "{query}"', { count: total, query: search })
-      : t('{count} books', { count: total })
+      : total === 1 ? t('{count} book', { count: total }) : t('{count} books', { count: total })
     : '';
 
   const removeBook = (book: Book) => {
@@ -1114,8 +1096,30 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
     });
   };
 
-  const showExport = view !== 'discover' && view !== 'hot';
-  const bookListExport = <BookListExport onPendingChange={hideLibraryControls ? undefined : setExportPending} disabled={activeIsLoading || activeIsPlaceholderData || !!activeError} source={filterActive
+  const fixedOrder = view === 'discover' || view === 'hot';
+  const showExport = !fixedOrder;
+  // A server with no books yet: say how to add the first one, and leave out the
+  // random picks there is nothing to pick from. Go by the server's count: the list
+  // itself is empty for a moment after every first answer, and dropping Discover then
+  // would load its picks twice.
+  const nothingYet = isPlainLibrary && !personalLibrary && !search && !filterActive && readFilter === 'all'
+    && !error && !isPlaceholderData && data?.total === 0;
+  const showDiscover = !hideLibraryControls && !search && !discoverHidden && !nothingYet
+    && !(paged && page > 1);
+  // Random picks, library landing only (not while searching).
+  const discoverSection = (
+    <DiscoverSection
+      density={density}
+      actionsDisabled={bulkBusy || selectAllBusy}
+      onClose={() => setDiscoverHidden(true)}
+      closeDisabled={discoverPreferenceSaving}
+      hideActions={cardDisplay.actionsHidden}
+      hideReadingTags={cardDisplay.readingTagsHidden}
+      hideShelfTags={cardDisplay.shelfTagsHidden}
+    />
+  );
+  const exportDisabled = activeIsLoading || activeIsPlaceholderData || !!activeError;
+  const exportSource: BookExportSource = filterActive
           ? { source: 'advanced', params: { ...advParams } }
           : { source: 'catalog', params: {
               sort,
@@ -1126,7 +1130,7 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
               ...(entityKind && entityId !== undefined && entityId !== '' ? {
                 [entityKind === 'rating' && me && !me.role.anonymous ? 'personal_rating' : entityKind]: String(entityId),
               } : {}),
-            } }} />;
+            } };
   const renderCatalogBook = (book: Book, i: number) => (
     <BookCard
       key={book.id}
@@ -1134,13 +1138,15 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
       showSeriesIndex={isSeries}
       style={{
         animationDelay: i < 24 ? `${i * 35}ms` : '0ms',
+        // Appended/window-remounted cards must be immediately usable;
+        // replaying fadeRise while scrolling would hide them again.
         animation: i < 24 ? undefined : 'none',
       }}
       quickEdit={canEdit && !selecting}
       canRead={!!me?.role?.viewer}
-      hideActions={cardActionsHidden}
-      hideReadingTags={readingTagsHidden}
-      hideShelfTags={shelfBadgesHidden}
+      hideActions={cardDisplay.actionsHidden}
+      hideReadingTags={cardDisplay.readingTagsHidden}
+      hideShelfTags={cardDisplay.shelfTagsHidden}
       customColumnDefinitions={visibleCustomColumns}
       selectable={selecting}
       selected={selected.has(book.id)}
@@ -1150,41 +1156,16 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
       removeLabel={t('Remove {title} from my library', { title: book.title })}
     />
   );
-
   return (
-    <main ref={setCatalogNode} className={`${styles.container} ${selecting && selected.size > 0 ? styles.containerBulkActive : ''}`} data-testid="catalog-page">
-      {tagPath !== undefined && <Link href="/tags" className={styles.back}>
-        <ChevronLeft size={16} aria-hidden="true" focusable={false} />{t('Tags')}
-      </Link>}
-      {filtered && (
-        <Link href={`/${ENTITY_PLURAL[entityKind!]}`} className={styles.back}>
-          <ChevronLeft size={16} />
-          {t('Show all {items}', { items: t(KIND_PLURAL_OPTIONS[entityKind!].label) })}
-        </Link>
-      )}
-
-      {/* Say why the library is a subset, and offer the way out. Without this a
-          saved filter is indistinguishable from missing books (#928). */}
-      {filterActive && (
-        <div className={styles.defaultFilterNotice} data-testid="default-filter-notice">
-          <SlidersHorizontal size={15} aria-hidden="true" focusable={false} />
-          <span>{t('Showing your default library view.')}</span>
-          <button type="button" className={styles.defaultFilterShowAll}
-            data-testid="default-filter-show-all"
-            onClick={() => { setShowingAll(true); setPage(1); }}>
-            {t('Show all books')}
-          </button>
-          {/* Open the form ON the saved criteria: a bare /search showed an
-              empty form, so "editing" the view meant rebuilding it from memory. */}
-          <Link href={advancedSearchHref(defaultFilter)} className={styles.defaultFilterEdit}>
-            {t('Edit default view')}
-          </Link>
-        </div>
-      )}
-
-      <div className={styles.header}>
+    <PageLayout ref={setCatalogNode} data-testid="catalog-page" bulkBarOpen={selecting && selected.size > 0}
+      title={heading} titleTestId="catalog-heading" titleFocusable titleHidden={renamingTag}
+      icon={PAGE_ICONS[tagPath !== undefined ? 'tags' : view ?? (entityKind && filtered ? ENTITY_PLURAL[entityKind] : 'library')]}
+      back={tagPath !== undefined ? { href: '/tags', label: t('Tags') } : filtered ? {
+        href: `/${ENTITY_PLURAL[entityKind!]}`,
+        label: t('Show all {items}', { items: t(KIND_PLURAL_OPTIONS[entityKind!].label) }),
+      } : undefined}
+      count={<>
         {filtered && <span className={styles.kindLabel}>{t(KIND_OPTIONS[entityKind!].label)}</span>}
-        <h1 data-testid="catalog-heading" tabIndex={-1} className={renamingTag ? 'sr-only' : styles.title}>{heading}</h1>
         {renamingTag ? (
           <form className={styles.renameForm} onSubmit={submitTagRename}>
             <label className="sr-only" htmlFor="tag-name-input">{t('Tag name')}</label>
@@ -1247,48 +1228,41 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
             </>
           ) : null
         )}
-        {/* role=status so the result count is announced when filters/search
-            change it and when load-more grows it (SC 4.1.3). */}
-        {countLabel && <span className={styles.count} role="status" data-testid="catalog-count">{countLabel}</span>}
-        {isSeries && (
-          <div className={styles.viewToggle} role="group" aria-label={t('Series view')}>
-            <button type="button" onClick={() => setSeriesPresentation('grid')}
-              aria-pressed={seriesPresentation === 'grid'} aria-label={t('Grid view')}>
-              <LayoutGrid size={17} aria-hidden="true" focusable={false} />
-            </button>
-            <button type="button" onClick={() => setSeriesPresentation('list')}
-              aria-pressed={seriesPresentation === 'list'} aria-label={t('List view')}>
-              <List size={17} aria-hidden="true" focusable={false} />
-            </button>
-          </div>
-        )}
-      </div>
-
-      {/* Toolbar */}
-      <div className={styles.toolbar}>
-        {isMyLibrary && <LibraryGroupingToggle grouped={groupBySeries} onChange={setGroupBySeries} />}
-        {/* #2475: the library landing keeps Export in View settings; filtered
-            views have no gear, so it stays in the toolbar there. */}
-        {showExport && hideLibraryControls && bookListExport}
-
-        {/* #1288: Upload is a library-wide ACTION, not one of the view-scoped
-            controls hideLibraryControls exists to hide (search box, Advanced,
-            read-status filter). Gating it there made it vanish on every entity
-            and discovery view, leaving no upload affordance outside the plain
-            Library route — classic keeps its navbar button on every page. */}
-        {canUpload && (
-          <Link href="/upload" className={styles.uploadLink}>
-            <UploadCloud size={16} aria-hidden="true" focusable={false} />
-            <span>{t('Upload books')}</span>
+        {!search && countLabel && <span className={styles.count} role="status" data-testid="catalog-count">{countLabel}</span>}
+      </>}
+      // Upload is also available on entity and discovery pages (#1288).
+      actions={canUpload && (
+        <Link href="/upload" className={styles.uploadLink} aria-label={t('Upload books')}>
+          <UploadCloud size={16} aria-hidden="true" focusable={false} />
+          <span>{isPhone ? t('Upload') : t('Upload books')}</span>
+        </Link>
+      )}>
+      {/* Say why the library is a subset, and offer the way out. Without this a
+          saved filter is indistinguishable from missing books (#928). */}
+      {filterActive && (
+        <div className={styles.defaultFilterNotice} data-testid="default-filter-notice">
+          <SlidersHorizontal size={15} aria-hidden="true" focusable={false} />
+          <span>{t('Showing your default library view.')}</span>
+          <button type="button" className={styles.defaultFilterShowAll}
+            data-testid="default-filter-show-all"
+            onClick={() => { setShowingAll(true); firstPage(); }}>
+            {t('Show all books')}
+          </button>
+          {/* Open the form ON the saved criteria: a bare /search showed an
+              empty form, so "editing" the view meant rebuilding it from memory. */}
+          <Link href={advancedSearchHref(defaultFilter)} className={styles.defaultFilterEdit}>
+            {t('Edit default view')}
           </Link>
-        )}
-        {!hideLibraryControls && (
-          <Link href="/search" className={styles.advancedLink} title={t('Advanced search')}>
-            <SlidersHorizontal size={15} />
-            <span className={styles.advancedLabel}>{t('Advanced')}</span>
-          </Link>
-        )}
+        </div>
+      )}
 
+      {/* Toolbar: stays in reach while the list scrolls (#1486). */}
+      <div ref={toolbarMarkerRef} aria-hidden="true" />
+      <div ref={toolbarRef} className={styles.toolbar} data-testid="catalog-toolbar">
+        {isMyLibrary && usesGrid && <LibraryGroupingToggle grouped={groupBySeries} onChange={(next) => {
+          setGroupBySeries(next);
+          scrollToListStart();
+        }} />}
         {/* Read status composes with text search and entity filters. Fixed
             discovery views own their server-side filter. */}
         {!isView && (
@@ -1296,10 +1270,14 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
           {READ_FILTERS.map((rf) => (
             <button
               key={rf.value}
+              ref={readFilter === rf.value ? activeFilterRef : undefined}
               type="button"
               className={readFilter === rf.value ? styles.segActive : styles.seg}
               aria-pressed={readFilter === rf.value}
-              onClick={() => setReadFilter(rf.value)}
+              onFocus={e => {
+                if (e.currentTarget.matches(':focus-visible')) revealFilter(e.currentTarget);
+              }}
+              onClick={() => { setReadFilter(rf.value); scrollToListStart(); }}
             >
               {t(rf.label)}
             </button>
@@ -1307,259 +1285,215 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
         </div>
         )}
 
-        <select
-          className={styles.sortSelect}
-          value={sort}
-          onChange={(e) => chooseSort(e.target.value)}
-          aria-label={t('Sort order')}
-        >
-          {activeSortOptions.map((opt) => (
-            <option key={opt.value} value={opt.value}>
-              {t(opt.label)}
-            </option>
-          ))}
-        </select>
+        {/* Hot is ordered by downloads and Discover is a random sample; the
+            server ignores a sort there, so a sort box would do nothing. */}
+        <div className={styles.viewControls} data-sticky-from>
+          {!fixedOrder && (
+            <select
+              className={styles.sortSelect}
+              value={sort}
+              onChange={(e) => { chooseSort(e.target.value); scrollToListStart(); }}
+              aria-label={t('Sort order')}
+            >
+              {activeSortOptions.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {t(opt.label)}
+                </option>
+              ))}
+            </select>
+          )}
+          <div className={styles.viewToggle} role="group" aria-label={t('Show books as')}>
+            <button type="button" onClick={() => setListView('grid')}
+              aria-pressed={listView === 'grid'} aria-label={t('Grid view')}>
+              <LayoutGrid size={17} aria-hidden="true" focusable={false} />
+            </button>
+            <button type="button" onClick={() => setListView('list')}
+              aria-pressed={listView === 'list'} aria-label={t('List view')}>
+              <List size={17} aria-hidden="true" focusable={false} />
+            </button>
+          </div>
+        </div>
 
-        <button
-          type="button"
-          className={selecting ? styles.selectBtnActive : styles.selectBtn}
-          disabled={bulkBusy}
-          onClick={() => {
-            selectAllRequest.current += 1;
-            setSelectAllBusy(false);
-            setSelecting((s) => !s);
-            setSelected(new Set());
-            setSelectAllError('');
-          }}
-          aria-pressed={selecting}
-          title={t('Select multiple')}
-        >
-          <ListChecks size={15} />
-          <span className={styles.selectLabel}>{selecting ? t('Done') : t('Select')}</span>
-        </button>
-        {selecting && (
-          <button type="button" className={styles.selectAllBtn}
-            onClick={() => { void selectAllBooks(); }}
-            // The complete-ID query does not depend on the next card page.
-            // Keep new-view loading guarded, but let a settled view select
-            // all while its background pagination is slow.
-            disabled={selectAllBusy || bulkBusy || total === 0
-              || (isFetching && (requestPage === 1 || resetKey !== accKeyRef.current))}
-            aria-busy={selectAllBusy}>
-            {selectAllBusy ? t('Selecting…') : t('Select all {count} books', { count: total })}
+        <div className={styles.selection}>
+          {selecting && (
+            <button type="button" className={styles.selectAllBtn}
+              onClick={() => { void selectAllBooks(); }}
+              // The complete-ID query does not depend on the next card page.
+              // Keep new-view loading guarded, but let a settled view select
+              // all while its background pagination is slow.
+              disabled={selectAllBusy || bulkBusy || total === 0
+                || (isFetching && (requestPage === 1 || resetKey !== accKeyRef.current))}
+              aria-busy={selectAllBusy}>
+              <ListChecks size={15} aria-hidden="true" focusable={false} />
+              {selectAllBusy ? t('Selecting…') : t('Select all {count} books', { count: total })}
+            </button>
+          )}
+          <button
+            type="button"
+            className={selecting ? styles.selectBtnActive : styles.selectBtn}
+            disabled={bulkBusy}
+            onClick={() => {
+              keepPlace();
+              selectAllRequest.current += 1;
+              setSelectAllBusy(false);
+              setSelecting((s) => !s);
+              setSelected(new Set());
+              setSelectAllError('');
+            }}
+            aria-pressed={selecting}
+            title={t('Select multiple')}
+          >
+            {!selecting && <ListChecks size={15} aria-hidden="true" focusable={false} />}
+            <span className={selecting ? undefined : styles.selectLabel}>{selecting ? t('Done') : t('Select')}</span>
           </button>
-        )}
+        </div>
 
         {/* Manual library scan (fork #780 / #665) — the SPA equivalent of the
             classic header's "Refresh Library" button. Spins while the background
-            ingest scan runs; the result is announced in the status line below. */}
+            ingest scan runs. */}
         <button
           type="button"
           className={styles.refreshBtn}
           onClick={() => { void libraryRefresh.refresh(); }}
+          aria-busy={libraryRefresh.isRefreshing}
           disabled={libraryRefresh.isRefreshing}
           title={t('Refresh library')}
           aria-label={t('Refresh library')}
         >
-          <span className={libraryRefresh.isRefreshing ? styles.refreshIconSpin : undefined}>
-            <RefreshCw size={15} />
-          </span>
+          {libraryRefresh.success ? <Check className={styles.refreshSuccess} size={18} aria-hidden="true" focusable={false} /> : (
+            <span className={libraryRefresh.isRefreshing ? styles.refreshIconSpin : undefined}>
+              <RefreshCw size={15} aria-hidden="true" focusable={false} />
+            </span>
+          )}
         </button>
 
-        {/* View settings (library landing only) — currently houses the Discover
-            section toggle; a natural home for future per-view preferences. */}
-        {!hideLibraryControls && (
-          <div className={styles.settingsWrap} ref={settingsRef}>
-            <button
-              type="button"
-              data-testid="catalog-view-settings"
-              ref={settingsTriggerRef}
-              className={settingsOpen ? styles.gearBtnActive : styles.gearBtn}
-              onClick={() => setSettingsOpen((o) => (o && exportPending.current) || !o)}
-              aria-expanded={settingsOpen}
-              title={t('View settings')}
-              aria-label={t('View settings')}
-            >
-              <Settings size={15} aria-hidden="true" focusable={false} />
-            </button>
-            {settingsOpen && (
-              <div ref={settingsMenuRef} className={styles.settingsMenu}
-                data-testid="catalog-view-settings-menu">
-                <p className={styles.settingsHead}>{t('View settings')}</p>
+        <ViewSettingsMenu exportSource={showExport ? exportSource : undefined} exportDisabled={exportDisabled}
+          toggles={<>
+            {/* Discover and hidden books belong to the library itself. */}
+            {!hideLibraryControls && <>
+              <label className={styles.settingsItem}>
+                <input
+                  type="checkbox"
+                  data-testid="show-discover-section"
+                  className={styles.settingsCheck}
+                  checked={!discoverHidden}
+                  disabled={discoverPreferenceSaving}
+                  onChange={(e) => setDiscoverHidden(!e.target.checked)}
+                />
+                <span>{t('Show Discover section')}</span>
+              </label>
+              {!me?.role?.anonymous && (
                 <label className={styles.settingsItem}>
                   <input
                     type="checkbox"
-                    data-testid="show-discover-section"
+                    data-testid="show-hidden-books"
                     className={styles.settingsCheck}
-                    checked={!discoverHidden}
-                    disabled={discoverPreferenceSaving}
-                    onChange={(e) => setDiscoverHidden(!e.target.checked)}
+                    checked={showHidden}
+                    disabled={showHiddenPreferenceSaving}
+                    onChange={(e) => setShowHidden(e.target.checked)}
                   />
-                  <span>{t('Show Discover section')}</span>
+                  <span>{t('Show hidden books')}</span>
                 </label>
-                {!me?.role?.anonymous && (
+              )}
+            </>}
+            <CardDisplayToggles display={cardDisplay} />
+          </>}>
+          {customColumnDefinitions.length > 0 && (
+            <fieldset className={styles.densityField}>
+              <legend>{t('Custom fields on book cards')}</legend>
+              {customColumnDefinitions.map((column) => (
+                <div key={column.id} className={styles.customFieldSetting}>
                   <label className={styles.settingsItem}>
-                    <input
-                      type="checkbox"
-                      data-testid="show-hidden-books"
-                      className={styles.settingsCheck}
-                      checked={showHidden}
-                      disabled={showHiddenPreferenceSaving}
-                      onChange={(e) => setShowHidden(e.target.checked)}
-                    />
-                    <span>{t('Show hidden books')}</span>
+                    <input type="checkbox" checked={visibleCustomColumns.some((item) => item.id === column.id)}
+                      onChange={() => toggleCustomColumn(column.id)} />
+                    <span>{column.name}</span>
                   </label>
-                )}
-                <label className={styles.settingsItem}>
                   <input
-                    type="checkbox"
-                    data-testid="show-card-actions"
-                    className={styles.settingsCheck}
-                    checked={!cardActionsHidden}
-                    disabled={cardActionsPreferenceSaving}
-                    onChange={(e) => setCardActionsHidden(!e.target.checked)}
+                    type="text"
+                    className={styles.customFieldLabel}
+                    defaultValue={customFieldLabels[String(column.id)] ?? ''}
+                    key={`${column.id}:${customFieldLabels[String(column.id)] ?? ''}`}
+                    maxLength={80}
+                    placeholder={t('Custom display name')}
+                    aria-label={t('Display name for {name}', { name: column.name })}
+                    onBlur={(event) => saveCustomFieldLabel(column.id, event.target.value)}
                   />
-                  <span>{t('Show Read now and edit buttons')}</span>
-                </label>
-                <label className={styles.settingsItem}>
-                  <input
-                    type="checkbox"
-                    data-testid="show-reading-tags"
-                    className={styles.settingsCheck}
-                    checked={!readingTagsHidden}
-                    disabled={readingTagsPreferenceSaving}
-                    onChange={(e) => setReadingTagsHidden(!e.target.checked)}
-                  />
-                  <span>{t('Show Reading tags')}</span>
-                </label>
-                <label className={styles.settingsItem}>
-                  <input
-                    type="checkbox"
-                    data-testid="show-shelf-tags"
-                    className={styles.settingsCheck}
-                    checked={!shelfBadgesHidden}
-                    disabled={shelfBadgesPreferenceSaving}
-                    onChange={(e) => setShelfBadgesHidden(!e.target.checked)}
-                  />
-                  <span>{t('Show shelf tags')}</span>
-                </label>
-                {shelfDragAvailable && (
-                  <label className={styles.settingsItem}>
-                    <input
-                      type="checkbox"
-                      data-testid="show-shelf-drag-handles"
-                      className={styles.settingsCheck}
-                      checked={!shelfDragHandlesHidden}
-                      disabled={shelfDragHandlesPreferenceSaving}
-                      onChange={(e) => setShelfDragHandlesHidden(!e.target.checked)}
-                    />
-                    <span>{t('Show shelf drag handles')}</span>
-                  </label>
-                )}
-                {showExport && !me?.role?.anonymous && <div className={styles.settingsExport}>{bookListExport}</div>}
-                {customColumnDefinitions.length > 0 && (
-                  <fieldset className={styles.densityField}>
-                    <legend>{t('Custom fields on book cards')}</legend>
-                    {customColumnDefinitions.map((column) => (
-                      <div key={column.id} className={styles.customFieldSetting}>
-                        <label className={styles.settingsItem}>
-                          <input type="checkbox" checked={visibleCustomColumns.some((item) => item.id === column.id)}
-                            onChange={() => toggleCustomColumn(column.id)} />
-                          <span>{column.name}</span>
-                        </label>
-                        <input
-                          type="text"
-                          className={styles.customFieldLabel}
-                          defaultValue={customFieldLabels[String(column.id)] ?? ''}
-                          key={`${column.id}:${customFieldLabels[String(column.id)] ?? ''}`}
-                          maxLength={80}
-                          placeholder={t('Custom display name')}
-                          aria-label={t('Display name for {name}', { name: column.name })}
-                          onBlur={(event) => saveCustomFieldLabel(column.id, event.target.value)}
-                        />
-                      </div>
-                    ))}
-                  </fieldset>
-                )}
-                <fieldset className={styles.densityField}>
-                  <legend>{t('Book density')}</legend>
-                  {DENSITY_OPTIONS.map((option) => (
-                    <label key={option.value} className={styles.settingsItem}>
-                      <input type="radio" name="book-density" value={option.value}
-                        className={styles.settingsCheck}
-                        checked={density === option.value}
-                        onChange={() => {
-                          // Gate the new page size until ResizeObserver reports
-                          // the tracks for this density; never query on stale
-                          // columns and then immediately refetch.
-                          setGridMeasured(false);
-                          setDensity(option.value);
-                        }} />
-                      <span>{t(option.label)}</span>
-                    </label>
-                  ))}
-                </fieldset>
-                <fieldset className={styles.densityField}>
-                  <legend>{t('Rows per load')}</legend>
-                  {(['1', '2', '3', '4', '5', '6'] as const).map((choice) => (
-                    <label key={choice} className={styles.settingsItem}>
-                      <input type="radio" name="catalog-rows" value={choice}
-                        className={styles.settingsCheck}
-                        checked={rowsChoice === choice} onChange={() => setRowsChoice(choice)} />
-                      <span>{choice}</span>
-                    </label>
-                  ))}
-                </fieldset>
-              </div>
-            )}
-          </div>
-        )}
+                </div>
+              ))}
+            </fieldset>
+          )}
+          <fieldset className={styles.densityField}>
+            <legend>{t('Show books as')}</legend>
+            {([['grid', 'Grid view'], ['list', 'List view']] as const).map(([value, label]) => (
+              <label key={value} className={styles.settingsItem}>
+                <input type="radio" name="book-list-view-default" value={value}
+                  className={styles.settingsCheck}
+                  checked={defaultView === value} onChange={() => setDefaultView(value)} />
+                <span>{t(label)}</span>
+              </label>
+            ))}
+            <p className={styles.settingsNote}>
+              {t('Used on every page where you have not picked one yourself.')}
+            </p>
+          </fieldset>
+          <DensityChoice density={density} onChange={(next) => {
+            // Gate the new page size until ResizeObserver reports the tracks
+            // for this density; never query on stale columns and then
+            // immediately refetch.
+            setGridMeasured(false);
+            setDensity(next);
+          }} />
+          {view !== 'discover' && <PagingChoice paging={paging} onChange={setPaging} booksPerPage={fallbackPerPage} />}
+          {!paged && <fieldset className={styles.densityField}>
+            <legend>{t('Rows per load')}</legend>
+            {(['1', '2', '3', '4', '5', '6'] as const).map((choice) => (
+              <label key={choice} className={styles.settingsItem}>
+                <input type="radio" name="catalog-rows" value={choice}
+                  className={styles.settingsCheck}
+                  checked={rowsChoice === choice} onChange={() => setRowsChoice(choice)} />
+                <span>{choice}</span>
+              </label>
+            ))}
+          </fieldset>}
+        </ViewSettingsMenu>
       </div>
       {selectAllError && <p className={styles.refreshStatusError}>{selectAllError}</p>}
 
       {view === 'discover' && <DiscoverSource />}
 
-      {/* Library-scan status (aria-live so the "please wait" → "complete"
-          transition is announced, SC 4.1.3). Hidden when idle + empty. */}
-      {(libraryRefresh.isRefreshing || libraryRefresh.message) && (
-        <p
-          className={libraryRefresh.error ? styles.refreshStatusError : styles.refreshStatus}
-          role="status"
-          aria-live="polite"
-        >
-          {libraryRefresh.message}
-        </p>
+      <div className={styles.refreshToast} role="status">
+        {libraryRefresh.message && (libraryRefresh.success
+          ? <CircleCheck className={styles.refreshSuccess} size={20} aria-hidden="true" focusable={false} />
+          : <CircleAlert className={styles.refreshAlert} size={20} aria-hidden="true" focusable={false} />)}
+        {libraryRefresh.message}
+      </div>
+
+      {search && countLabel && (
+        <p className={styles.count} role="status" data-testid="catalog-count">{countLabel}</p>
       )}
 
-      {/* Discover: random picks, library landing only (not while searching). */}
-      {!hideLibraryControls && !search && !discoverHidden && (
-        <DiscoverSection
-          actionsDisabled={bulkBusy || selectAllBusy}
-          onClose={() => setDiscoverHidden(true)}
-          closeDisabled={discoverPreferenceSaving}
-          hideActions={cardActionsHidden}
-          hideReadingTags={readingTagsHidden}
-          hideShelfTags={shelfBadgesHidden}
-        />
-      )}
+      {/* A phone shows its first rows of books before Discover. */}
+      {showDiscover && (isGroupedLibrary
+        || !(isPhone && (isFirstLoad || (usesGrid && !error && allBooks.length > 0)))) && discoverSection}
 
       {/* One stable grid node spans first-load, loaded, empty, and error states.
           ResizeObserver is therefore the only owner of column measurement and
           never has to follow a loading -> loaded ref replacement (#1813 item 8). */}
-      {(usesGrid || isFirstLoad) && (
+      <div ref={listStartRef} aria-hidden="true" />
         <div
           ref={setGridNode}
           data-testid="catalog-grid"
-          data-catalog-column-count={columnCount}
+          data-catalog-column-count={usesGrid ? columnCount : undefined}
           data-virtualized-grid={usesGrid && !isGroupedLibrary ? 'true' : undefined}
-          className={`${styles.grid} ${styles[`density_${density}`]}${isGroupedLibrary ? ` ${styles.gridGrouped}` : ''}`}
+          role={!usesGrid && allBooks.length > 0 ? 'list' : undefined}
+          className={usesGrid ? `${styles.grid} ${styles[`density_${density}`]}${isGroupedLibrary ? ` ${styles.gridGrouped}` : ''}` : undefined}
         >
           {isFirstLoad && (
             <div className={styles.gridLoading}>
               <SpinnerCentered size={36} />
             </div>
           )}
-          {usesGrid && !isFirstLoad && !activeError && hasItems && (useServerGrouped ? (
+          {isGroupedLibrary && !isFirstLoad && !activeError && hasItems && (useServerGrouped ? (
             <ServerSeriesGroupedBooks
               entries={groupedEntries}
               scope="my"
@@ -1570,14 +1504,15 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
               groupBooksClassName={styles.seriesGroupBooks}
               renderBook={renderCatalogBook}
             />
-          ) : isGroupedLibrary ? (
+          ) : (
             <SeriesGroupedBooks
               books={allBooks}
               groupClassName={styles.seriesGroup}
               groupBooksClassName={styles.seriesGroupBooks}
               renderBook={renderCatalogBook}
             />
-          ) : (
+          ))}
+          {usesGrid && !isGroupedLibrary && !isFirstLoad && !error && allBooks.length > 0 && (
             <VirtualizedGridRows
               items={allBooks}
               columnCount={columnCount}
@@ -1586,12 +1521,44 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
               itemKey={(book) => book.id}
               rowClassName={styles.virtualRow}
               spacerClassName={styles.virtualSpacer}
-              layoutKey={[density, cardActionsHidden, selecting, isSeries, canEdit, !!me?.role?.viewer].join('|')}
+              // Never past the first load, so more books arriving doesn't move it.
+              insert={isPhone && showDiscover ? { row: Math.min(rowsPerLoad, 3) - 1, node: discoverSection } : undefined}
+              layoutKey={[density, cardDisplay.actionsHidden, selecting, isSeries, canEdit, !!me?.role?.viewer].join('|')}
               renderItem={renderCatalogBook}
             />
-          ))}
+          )}
+          {!usesGrid && !isFirstLoad && !error && allBooks.length > 0 && (
+            <VirtualizedGridRows
+              items={allBooks}
+              columnCount={1}
+              gridNode={gridNode}
+              gridTop={gridTop}
+              itemKey={(book) => book.id}
+              rowClassName={styles.virtualListRow}
+              spacerClassName={styles.virtualSpacer}
+              layoutKey={['list', selecting].join('|')}
+              estimatedRowHeight={84}
+              renderItem={(book) => (
+                <BookListRow
+                  book={book}
+                  inSeries={isSeries}
+                  quickEdit={canEdit}
+                  canRead={!!me?.role?.viewer}
+                  hideActions={cardDisplay.actionsHidden}
+                  hideReadingTags={cardDisplay.readingTagsHidden}
+                  hideShelfTags={cardDisplay.shelfTagsHidden}
+                  customColumnDefinitions={visibleCustomColumns}
+                  selectable={selecting}
+                  selected={selected.has(book.id)}
+                  selectionDisabled={selectAllBusy || bulkBusy}
+                  onToggleSelect={toggleSelect}
+                  onRemove={personalLibrary && isPlainLibrary && !search && !filterActive ? removeBook : undefined}
+                  removeLabel={t('Remove {title} from my library', { title: book.title })}
+                />
+              )}
+            />
+          )}
         </div>
-      )}
 
       {!isFirstLoad && (activeError ? (
         <EmptyState message={activeError instanceof Error ? activeError.message : t('Failed to load books.')} />
@@ -1602,6 +1569,13 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
               ? t('Nothing is missing — the global library is still on the server. What you see here is your selection in My Library. Add books from the global library; they appear here and on your e-reader.')
               : t('Your administrator chooses which books are in your library. Ask them to add books, or to let you browse the global library.')}>
             {me?.role?.browse_global && <Link href="/global" className={styles.uploadLink}>{t('Browse the global library')}</Link>}
+          </EmptyState>
+        ) : nothingYet && canUpload ? (
+          <EmptyState title={t('Your library is empty')}
+            message={me?.role?.admin
+              ? t('Upload your first books, or copy them into the ingest folder and they are added for you.')
+              : t('Upload your first books to get started.')}>
+            <Link href="/upload" className={styles.uploadLink}>{t('Upload books')}</Link>
           </EmptyState>
         ) : <EmptyState
           message={
@@ -1618,28 +1592,6 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
           )}
         </EmptyState>
         }</>
-      ) : isSeries && seriesPresentation === 'list' && !selecting ? (
-            <ul className={styles.bookList} role="list">
-              {allBooks.map((book) => (
-                <li key={book.id}>
-                  <Link href={`/book/${book.id}`} className={styles.bookListItem}
-                    aria-label={t('Open details for {title}', { title: book.title })}>
-                    <span className={styles.bookListCover}>
-                      <BookCover coverUrl={book.cover_url} title={book.title} authors={book.authors} />
-                    </span>
-                    <span className={styles.bookListInfo}>
-                      <strong>{book.title}</strong>
-                      <span>{formatAuthors(book.authors)}</span>
-                    </span>
-                    {book.series_index != null && (
-                      <span className={styles.bookListIndex}>
-                        {t('Book {number}', { number: Number.isInteger(book.series_index) ? book.series_index : String(book.series_index) })}
-                      </span>
-                    )}
-                  </Link>
-                </li>
-              ))}
-            </ul>
       ) : null)}
 
       {!isFirstLoad && !activeError && hasItems && hasMore && (
@@ -1661,9 +1613,13 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
             </div>
       )}
 
+      {paged && !isFirstLoad && !activeError && hasItems && (
+        <Pager page={page} pages={pages} busy={activeIsPlaceholderData} onPage={turnPage} />
+      )}
+
       {selecting && selected.size > 0 && (
         <BulkBar
-          ids={[...selected]}
+          ids={[...selected]} books={allBooks}
           personalLibrary={personalLibrary}
           onClear={() => {
             selectAllRequest.current += 1;
@@ -1684,11 +1640,11 @@ export function Catalog({ entityKind, entityId, view, defaultFilter, tagPath }: 
             // Reset the accumulated grid so the refetched first page replaces it
             // (the load-more accumulator otherwise keeps stale/deleted cards).
             setAllBooks([]);
-            setPage(1);
+            setScrolledPage(1);
             accKeyRef.current = '';
           }}
         />
       )}
-    </main>
+    </PageLayout>
   );
 }

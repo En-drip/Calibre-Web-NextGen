@@ -1,5 +1,6 @@
 import { useEffect, useId, useState, type ReactNode } from 'react';
-import { Link, useSearch } from 'wouter';
+import { Link } from 'wouter';
+import { useSearch } from 'wouter/use-browser-location';
 import { ChevronLeft, ChevronRight, Folder, FolderOpen, Pencil, Tag } from 'lucide-react';
 import { useColumns, useCcTree, useCcBooks, useMe } from '../lib/queries';
 import { apiUrl, type CcNode } from '../lib/api';
@@ -12,9 +13,12 @@ import { useCardActionsHidden } from '../lib/useCardActionsHidden';
 import { useReadingTagsHidden } from '../lib/useReadingTagsHidden';
 import { useShelfBadgesHidden } from '../lib/useShelfBadgesHidden';
 import { clampPage } from '../lib/pagination';
+import { ccNodeHref, ccPathLabel } from '../lib/ccPath';
 import { canReadBooks } from '../lib/permissions';
 import { usePersistentBool } from '../lib/usePersistentBool';
 import { CcValueEditor } from './CcValueEditor';
+import { PageLayout } from '../components/PageLayout';
+import { PAGE_ICONS } from '../lib/pageIcons';
 import styles from './CcBrowse.module.css';
 
 /** True when `selected` is `nodePath` itself or a deeper descendant, so the
@@ -46,7 +50,7 @@ function TreeNode({ node, colId, selected, booksSlot }: {
     if (isAncestorPath(selected, node.path)) setExpanded(true);
   }, [selected, node.path]);
   const isSelected = selected === node.path;
-  const href = `/cc/${colId}?path=${encodeURIComponent(node.path)}`;
+  const href = ccNodeHref(colId, node.path);
   const link = (
     <Link href={href}
       className={isSelected ? `${styles.nodeLink} ${styles.nodeLinkActive}` : styles.nodeLink}
@@ -165,6 +169,7 @@ function NodeBooks({ colId, path, variant }: {
     setPage(1);
   }
   const { data, isLoading, isFetching, isPlaceholderData, isError, error, refetch } = useCcBooks(colId, path, page);
+  const tree = useCcTree(colId);
   const { data: me } = useMe();
   const [cardActionsHidden] = useCardActionsHidden();
   const [readingTagsHidden] = useReadingTagsHidden();
@@ -190,7 +195,7 @@ function NodeBooks({ colId, path, variant }: {
     <>
       <div className={styles.sectionHeader}>
         <span className={styles.sectionTitle}>
-          {path || t('All')}
+          {path ? ccPathLabel(tree.data?.nodes ?? [], path) : t('All')}
         </span>
         <span className={styles.count}>{t(total === 1 ? '{count} book' : '{count} books', { count: total })}</span>
       </div>
@@ -237,8 +242,8 @@ function NodeBooks({ colId, path, variant }: {
  *  the SPA's existing localStorage-preference mechanism. */
 export function CcBrowse({ id }: { id?: string }) {
   const t = useT();
-  const search = useSearch();
-  const path = new URLSearchParams(search).get('path') ?? '';
+  // Read the raw query so URLSearchParams decodes a category path exactly once.
+  const path = new URLSearchParams(useSearch()).get('path') ?? '';
   const [afterChildren, setAfterChildren] = usePersistentBool('cwng:cc-books-after-children', false);
   // Edit mode replaces the books with a value editor: picking values and acting
   // on them is a different job from reading them, and showing both at once just
@@ -254,16 +259,11 @@ export function CcBrowse({ id }: { id?: string }) {
   // carries a "Tree" badge; a flat one does not, because it has no tree.
   if (!id) {
     return (
-      <div className={styles.container}>
-        <div className={styles.header}>
-          <h1 className={styles.title}>{t('Custom columns')}</h1>
-          {me && !me.role.anonymous && <a className={styles.profile} href={apiUrl('/me')}>{t('Choose visible columns')}</a>}
-          {!!columns.data?.items.length && (
-            <span className={styles.count}>
-              {t(columns.data.items.length === 1 ? '{count} column' : '{count} columns', { count: columns.data.items.length })}
-            </span>
-          )}
-        </div>
+      <PageLayout title={t('Custom columns')} icon={PAGE_ICONS.customColumns}
+        count={!!columns.data?.items.length
+          && t(columns.data.items.length === 1 ? '{count} column' : '{count} columns', { count: columns.data.items.length })}
+        actions={me && !me.role.anonymous
+          && <a className={styles.profile} href={apiUrl('/me')}>{t('Choose visible columns')}</a>}>
         {columns.isLoading ? <SpinnerCentered size={40} /> : columns.isError ? (
           <RequestError title={t('Could not load columns')} error={columns.error} retrying={columns.isFetching} retry={() => { void columns.refetch(); }} />
         ) : (columns.data?.items.length ?? 0) === 0 ? (
@@ -284,7 +284,7 @@ export function CcBrowse({ id }: { id?: string }) {
             ))}
           </ul>
         )}
-      </div>
+      </PageLayout>
     );
   }
 
@@ -300,15 +300,13 @@ export function CcBrowse({ id }: { id?: string }) {
   // Column mode: toolbar + values + books. Edit mode takes the full width --
   // the value list is the page in that mode, and it is wide.
   return (
-    <div className={editing ? `${styles.container} ${styles.containerFull}` : styles.container}>
-      <Link href="/cc" className={styles.back}>
-        <ChevronLeft size={16} aria-hidden="true" focusable={false} />
-        {t('Custom columns')}
-      </Link>
-      <div className={styles.header}>
-        <h1 className={styles.title}>
-          {tree.data?.column.name ?? t('Browse by Column')}
-        </h1>
+    <PageLayout width={editing ? 'full' : 'wide'} icon={PAGE_ICONS.customColumns}
+      title={tree.data?.column.name ?? t('Browse by Column')}
+      back={{ href: '/cc', label: t('Custom columns') }}
+      hint={!editing && (isHierarchical
+        ? t('Select a category to see the books assigned to it and all of its sub-categories.')
+        : t('Select a value to see the books assigned to it.'))}
+      actions={<>
         {/* Books-placement only makes sense while browsing. */}
         {!editing && (
           <div className={styles.toolbar}>
@@ -346,14 +344,7 @@ export function CcBrowse({ id }: { id?: string }) {
             <Pencil size={15} aria-hidden="true" focusable={false} /> {t('Edit')}
           </button>
         ) : null}
-      </div>
-      {!editing && (
-        <p className={styles.hint}>
-          {isHierarchical
-            ? t('Select a category to see the books assigned to it and all of its sub-categories.')
-            : t('Select a value to see the books assigned to it.')}
-        </p>
-      )}
+      </>}>
       {tree.isLoading ? <SpinnerCentered size={40} /> : tree.isError ? (
         <RequestError title={t('Could not load column')} error={tree.error} retrying={tree.isFetching} retry={() => { void tree.refetch(); }} />
       ) : editing ? (
@@ -365,6 +356,6 @@ export function CcBrowse({ id }: { id?: string }) {
           {!useInset && <NodeBooks colId={id} path={path} variant="section" />}
         </>
       )}
-    </div>
+    </PageLayout>
   );
 }

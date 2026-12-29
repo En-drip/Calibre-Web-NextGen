@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useLocation } from 'wouter';
-import { Download, Globe, Library, ListChecks, Pin, PinOff, X } from 'lucide-react';
+import { Download, Pin, PinOff, Unplug, X } from 'lucide-react';
+import { PAGE_ICONS } from '../lib/pageIcons';
+import { initials } from '../lib/initials';
 import { useMe, useShelves } from '../lib/queries';
 import { useT } from '../lib/i18n';
+import { useDevices, isPresent } from '../lib/device';
 import { useIsDrawerMode } from '../lib/a11y/useIsDrawerMode';
 import { useFocusTrap } from '../lib/a11y/useFocusTrap';
 import { useAnnouncer } from '../lib/a11y/announcer';
@@ -30,6 +33,7 @@ export function Sidebar({ open, onClose, onNavigate }: SidebarProps) {
   const [location] = useLocation();
   const t = useT();
   const announce = useAnnouncer();
+  const devices = useDevices();
   const me = useMe().data;
   const shelfDrag = useShelfDrag();
   const shelves = (useShelves().data?.items ?? []).filter((shelf) => canEditShelf(me, shelf));
@@ -109,15 +113,59 @@ export function Sidebar({ open, onClose, onNavigate }: SidebarProps) {
             <li>
               <Link href="/" className={linkClass('/')} aria-current={isActive(location, '/') ? 'page' : undefined}
                 onClick={onNavigate}>
-                <Library size={18} className={styles.icon} aria-hidden="true" focusable={false} />
+                <PAGE_ICONS.library size={18} className={styles.icon} aria-hidden="true" focusable={false} />
                 <span>{t(personalLibrary ? 'My Library' : 'Library')}</span>
               </Link>
             </li>
+            {devices.filter(isPresent).map((device) => {
+              const href = `/device/${encodeURIComponent(device.id)}`;
+              const active = isActive(location, href);
+              const eject = t('Eject {name}', { name: device.name });
+              return (
+                <li key={device.id}>
+                  <ul className={styles.shelfList} role="list" aria-label={t('Connected device')}>
+                    <li className={styles.sectionHeader} data-testid={`sidebar-device-${device.id}`}>
+                      {device.status === 'connected' ? (
+                        <>
+                          <Link href={href} className={active ? styles.shelfItemActive : styles.shelfItem}
+                            aria-current={active ? 'page' : undefined} onClick={onNavigate} title={device.name}>
+                            <span className={styles.shelfInitials} aria-hidden="true">{initials(device.name)}</span>
+                            <span className={styles.shelfName}>{device.name}</span>
+                            <span className={styles.shelfCount}>{device.entries.length}</span>
+                          </Link>
+                          <button type="button" className={styles.sectionControl}
+                            aria-label={eject} title={eject} data-testid={`sidebar-device-${device.id}-eject`}
+                            disabled={device.busy !== null}
+                            onClick={() => {
+                              void device.eject().then(
+                                () => announce(t('{name} ejected. It is safe to unplug.', { name: device.name })),
+                                () => announce(t('Could not confirm safe eject. Keep the Kindle connected and try again.')),
+                              );
+                            }}>
+                            <Unplug size={16} aria-hidden="true" focusable={false} />
+                          </button>
+                        </>
+                      ) : (
+                        <Link href={href} className={styles.shelfItem} onClick={onNavigate}
+                          data-testid={`sidebar-device-${device.id}-state`}>
+                          <span className={styles.shelfInitials} aria-hidden="true">{initials(device.name || device.label)}</span>
+                          <span className={styles.shelfName}>
+                            {device.status === 'connecting' ? t('Connecting…')
+                              : device.status === 'ejected' ? t('{name} ejected', { name: device.name || device.label })
+                              : t('{name} not connected', { name: device.label })}
+                          </span>
+                        </Link>
+                      )}
+                    </li>
+                  </ul>
+                </li>
+              );
+            })}
             {showGlobalLibrary && (
               <li>
                 <Link href="/global" className={linkClass('/global')}
                   aria-current={isActive(location, '/global') ? 'page' : undefined} onClick={onNavigate}>
-                  <Globe size={18} className={styles.icon} aria-hidden="true" focusable={false} />
+                  <PAGE_ICONS.globalLibrary size={18} className={styles.icon} aria-hidden="true" focusable={false} />
                   <span>{t('Global Library')}</span>
                 </Link>
               </li>
@@ -131,7 +179,7 @@ export function Sidebar({ open, onClose, onNavigate }: SidebarProps) {
             <li>
               <Link href="/tasks" className={linkClass('/tasks')}
                 aria-current={isActive(location, '/tasks') ? 'page' : undefined} onClick={onNavigate}>
-                <ListChecks size={18} className={styles.icon} aria-hidden="true" focusable={false} />
+                <PAGE_ICONS.tasks size={18} className={styles.icon} aria-hidden="true" focusable={false} />
                 <span>{t('Tasks')}</span>
               </Link>
             </li>
@@ -149,7 +197,7 @@ export function Sidebar({ open, onClose, onNavigate }: SidebarProps) {
                       onDrop={(event) => shelfDrag?.nativeDrop(shelf.id, event)}
                       aria-label={shelf.name}
                     >
-                      <span className={styles.shelfInitials} aria-hidden="true">{shelf.name}</span>
+                      <span className={styles.shelfInitials} aria-hidden="true">{initials(shelf.name)}</span>
                       <span className={styles.shelfName}>{shelf.name}</span>
                     </div>
                   </li>

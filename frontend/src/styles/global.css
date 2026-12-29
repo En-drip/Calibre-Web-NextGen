@@ -38,6 +38,9 @@
     text-rendering: optimizeLegibility;
   }
 
+  /* Checkboxes, radios and sliders in the theme's colour, not the browser's. */
+  input { accent-color: var(--accent); }
+
   h1, h2, h3 {
     font-family: var(--font-display);
     line-height: var(--lh-tight);
@@ -112,4 +115,9 @@
     white-space: nowrap;
     border: 0;
   }
+}
+
+/* An iPhone zooms into a field with letters under 16px and stays zoomed, with the edges of the page cut off. */
+@supports (-webkit-touch-callout: none) {
+  input:not([type='checkbox'], [type='radio'], [type='range']), select, textarea { font-size: max(16px, 1em) !important; }
 }

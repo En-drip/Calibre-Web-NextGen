@@ -123,7 +123,7 @@ def test_the_parser_actually_finds_the_calls():
         "claim_deletion", "complete_deletion",
         "get_collections", "complete_collections",
         "pull_annotations", "push_annotations",
-        "get_library", "update_read_status", "pair_start", "pair_poll",
+        "get_library", "get_book_description", "update_read_status", "pair_start", "pair_poll",
     }
     assert "annotations" in calls["push_annotations"]
     assert calls["update_read_status"] >= {"document", "status"}
@@ -181,7 +181,7 @@ def test_inventory_declares_every_body_field_in_both_spore_contracts():
 
 def test_delivery_calls_declare_every_body_field_in_both_spore_contracts():
     expected = {
-        "claim_delivery": {"device", "device_id", "free_space", "total_space"},
+        "claim_delivery": {"device", "device_id", "free_space", "total_space", "skip"},
         "complete_delivery": {
             "device", "device_id", "delivery_id", "claim_token",
             "lpath", "checksum", "size", "mtime",
