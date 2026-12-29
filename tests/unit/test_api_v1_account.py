@@ -95,6 +95,7 @@ def test_password_change_success_204():
              patch.object(mod, "check_password_hash", return_value=True), \
              patch.object(mod, "valid_password", return_value="Newpass123"), \
              patch.object(mod, "generate_password_hash", return_value="NEWHASH"), \
+             patch.object(mod, "sign_ins"), \
              patch.object(mod, "ub", SimpleNamespace(session=mock_session)):
             resp = inspect.unwrap(mod.change_password)()
     assert resp[1] == 204
@@ -534,3 +535,93 @@ def test_password_policy_mirrors_config():
     with patch.object(mod, "config", cfg):
         out = mod._password_policy()
     assert out["enabled"] is False and out["min_length"] == 0
+
+
+# ── own Hardcover key (#3086) ────────────────────────────────────────────────
+
+@pytest.mark.unit
+def test_hardcover_key_is_checked_saved_and_never_sent_back(monkeypatch, tmp_path):
+    from cps import ub
+    from cps.services import hardcover
+    from tests.unit.koreader_library_world import LibraryWorld
+    verdicts = {"good": True, "old": False, "offline": None}
+    monkeypatch.setattr(hardcover, "token_status", lambda token: {"valid": verdicts[token]})
+    world = LibraryWorld(monkeypatch, tmp_path)
+    world.enable_web()
+    try:
+        world.add_user("alice")
+        world.add_user("bob")
+        alice = world.browser("alice")
+
+        def save(key):
+            return alice.post("/api/v1/account/hardcover-key", json={"key": key})
+
+        def stored(name="alice"):
+            world.session.expire_all()
+            return world.session.query(ub.User).filter_by(name=name).one().hardcover_token
+
+        assert alice.get("/api/v1/account").get_json()["hardcover"]["key_saved"] is False
+        assert save("Bearer good ").get_json() == {"key_saved": True, "checked": True}
+        assert stored() == "good" and not stored("bob")
+        page = alice.get("/api/v1/account")
+        assert page.get_json()["hardcover"]["key_saved"] is True
+        assert "good" not in page.get_data(as_text=True)
+
+        # A refused key leaves the working one in place.
+        refused = save("old")
+        assert refused.status_code == 400 and refused.get_json()["error"]["code"] == "key_rejected"
+        assert stored() == "good"
+
+        assert save("offline").get_json() == {"key_saved": True, "checked": False}
+        assert save("").get_json() == {"key_saved": False, "checked": False}
+        assert not stored()
+    finally:
+        world.close()
+
+
+@pytest.mark.unit
+def test_an_account_without_a_password_can_set_its_first_one(monkeypatch, tmp_path):
+    """#2572: reverse-proxy auto-created accounts are stored with an empty
+    password. The New UI must let them set one (classic profile parity), and the
+    new password must then work for Basic Auth clients. An account that HAS a
+    password still has to prove it."""
+    from cps import constants
+    from tests.unit.koreader_library_world import LibraryWorld
+    world = LibraryWorld(monkeypatch, tmp_path)
+    world.enable_web()
+    import cps.helper
+    monkeypatch.setattr(cps.helper.config, "config_password_policy", False, raising=False)
+    try:
+        proxy_user = world.add_user("proxy")
+        proxy_user.password = ""
+        alice_user = world.add_user("alice")
+        for user in (proxy_user, alice_user):
+            user.role |= constants.ROLE_PASSWD
+        world.session.commit()
+
+        proxy = world.browser("proxy")
+        assert proxy.get("/api/v1/account").get_json()["has_password"] is False
+        # Policy off must not turn a missing value into a working password.
+        for payload in ({}, {"new_password": ""}, {"new_password": None},
+                        {"new_password": ["not a string"]}):
+            assert proxy.post("/api/v1/account/password", json=payload).status_code == 400
+            assert proxy.get("/api/v1/account").get_json()["has_password"] is False
+        resp = proxy.post("/api/v1/account/password",
+                          json={"current_password": "", "new_password": "Newpass123!"})
+        assert resp.status_code == 204, resp.get_data(as_text=True)
+        assert proxy.get("/api/v1/account").get_json()["has_password"] is True
+        assert world.client.get("/kosync/users/auth",
+                                headers=world.basic("proxy", "Newpass123!")).status_code == 200
+        # Once set, the next change needs it like any other account.
+        again = proxy.post("/api/v1/account/password",
+                           json={"current_password": "", "new_password": "Other123!"})
+        assert again.status_code == 400
+
+        alice = world.browser("alice")
+        assert alice.get("/api/v1/account").get_json()["has_password"] is True
+        blind = alice.post("/api/v1/account/password", json={"new_password": "Other123!"})
+        assert blind.status_code == 400
+        assert world.client.get("/kosync/users/auth",
+                                headers=world.basic("alice")).status_code == 200
+    finally:
+        world.close()

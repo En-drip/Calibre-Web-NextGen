@@ -38,6 +38,7 @@ Reference: https://github.com/koreader/koreader-sync-server
 """
 
 import base64
+import hashlib
 import math
 import os
 import re
@@ -50,7 +51,7 @@ from urllib.parse import quote
 from ...services import SyncToken as SyncToken, hardcover
 from ...services import (device_capabilities, device_delivery,
                          device_reading_position as device_positions)
-from ...services.place_arbiter import Report, report_wins
+from ...services.place_arbiter import Report, effective_observation_time, report_wins
 from ...services.share_place import gates_enforced
 from ...kobo import push_reading_state_to_hardcover
 
@@ -92,6 +93,9 @@ MAX_DOCUMENT_LENGTH = 255  # Maximum document identifier length
 MAX_PROGRESS_LENGTH = 255  # Maximum progress string length
 MAX_DEVICE_LENGTH = 100    # Maximum device name length
 MAX_DEVICE_ID_LENGTH = 100 # Maximum device ID length
+# The KOReader plugin reports a failed sync after two silent seconds, so a push
+# waits this long at most for its exact Kobo place.
+SPAN_WAIT_SECONDS = 1
 MAX_INVENTORY_BYTES = 2 * 1024 * 1024
 MAX_INVENTORY_ITEMS = 5000
 INVENTORY_CHECKSUM_BATCH = 500  # Below SQLite's legacy 999 bind parameter limit.
@@ -244,6 +248,27 @@ def client_accepts_percentage_only() -> bool:
     return POSITION_KIND_PERCENTAGE in _advertised_position_kinds()
 
 
+# ``GET /kosync/syncs/documents`` names a book by this prefix and its id in hex:
+# 32 hex digits, as clients expect, but not the checksum of any file.
+_LISTED_DOCUMENT_PREFIX = hashlib.md5(b"cwng listed document", usedforsecurity=False).hexdigest()[:20]
+
+
+def listed_document(book_id: int) -> str:
+    """The name ``/kosync/syncs/documents`` gives a book."""
+    return "%s%012x" % (_LISTED_DOCUMENT_PREFIX, book_id)
+
+
+def _listed_book_id(document: str):
+    """The book id in a name from :func:`listed_document`, or None."""
+    name = document.lower()
+    if len(name) != 32 or not name.startswith(_LISTED_DOCUMENT_PREFIX):
+        return None
+    try:
+        return int(name[len(_LISTED_DOCUMENT_PREFIX):], 16)
+    except ValueError:
+        return None
+
+
 def _book_for_numeric_document(response_data, document, user):
     """Resolve a ``document`` that is a decimal Calibre book id, for ``user``.
 
@@ -337,9 +362,11 @@ def is_valid_key_field(field: Any, max_length: int = MAX_DOCUMENT_LENGTH) -> boo
 
 def authenticate_user() -> Optional[ub.User]:
     """
-    Authenticate user using HTTP Basic Authentication (RFC 7617).
+    Authenticate user using HTTP Basic Authentication (RFC 7617), or the
+    X-Auth-User / X-Auth-Key headers of the stock KOSync protocol.
 
     Expects Authorization header with format: 'Basic <base64(username:password)>'
+    The stock headers work with app passwords only (see _authenticate_kosync_key).
 
     Security considerations:
         - Uses constant-time password comparison via check_password_hash
@@ -349,11 +376,13 @@ def authenticate_user() -> Optional[ub.User]:
     Returns:
         User object if authentication succeeds, None otherwise
     """
-    if config.config_allow_reverse_proxy_header_login:
-        if user := usermanagement.load_user_from_reverse_proxy_header(request):
-            return user
+    if user := usermanagement.load_device_user_from_reverse_proxy_header(request):
+        return user
 
     auth_header = request.headers.get('Authorization')
+
+    if not auth_header and request.headers.get("X-Auth-Key"):
+        return _authenticate_kosync_key()
 
     if not auth_header or not auth_header.startswith('Basic '):
         log.debug("Missing or invalid Authorization header")
@@ -436,6 +465,35 @@ def authenticate_user() -> Optional[ub.User]:
     # device-side credentials after a password change.
     log.info("KOReader auth: Invalid password for user: %s", username)
     pacing.failed(username, password)
+    return None
+
+
+def _authenticate_kosync_key() -> Optional[ub.User]:
+    """Sign in with the stock KOSync headers, or None.
+
+    Clients written for KOReader's own sync server send the account name in
+    X-Auth-User and the MD5 of the password in X-Auth-Key. An account password
+    is kept as a slow salted hash, which an MD5 can't be checked against, so
+    only app passwords work here. Those are random, so a wrong key is no
+    useful guess and needs no pacing.
+    """
+    username = request.headers.get("X-Auth-User") or ""
+    key = request.headers["X-Auth-Key"]
+    if not is_valid_key_field(username, max_length=MAX_DEVICE_LENGTH):
+        log.debug("Invalid X-Auth-User format")
+        return None
+    try:
+        user = ub.session.query(ub.User).filter(
+            func.lower(ub.User.name) == username.lower()
+        ).first()
+    except SQLAlchemyError as e:
+        log.error("Database error during user lookup: %s", e)
+        return None
+    if user and usermanagement._verify_app_password_kosync_key(user, key):
+        log.debug("KOReader auth: authenticated via X-Auth-Key: %s", username)
+        return user
+    log.info("KOReader auth: X-Auth-Key not accepted for user: %s. Apps that sign in "
+             "this way need an app password, made on the account page", username)
     return None
 
 
@@ -810,7 +868,7 @@ def update_book_read_status(user, book_id: int, percentage: float, *,
                             source_document=None, source_progress=None,
                             web_report=False, source_cfi=None, source_format="epub",
                             report_received_at=None, web_status_accepted=True,
-                            unidentified_place=False):
+                            unidentified_place=False, converted_koreader_span=(None, None)):
     """
     Update the user's ReadBook status based on reading progress percentage.
 
@@ -890,12 +948,12 @@ def update_book_read_status(user, book_id: int, percentage: float, *,
     # savepoint/transaction boundary; position acceptance itself is SQL-only.
     ub.session.flush()
     if shared_accepted:
-        from ...services.kobo_place_gate import write_shared_bookmark, koreader_span
+        from ...services.kobo_place_gate import write_shared_bookmark
         if web_report:
             from ...services.reading_position import web_span
             location, identity = web_span(book_id, source_cfi, source_format)
         else:
-            location, identity = koreader_span(book_id, source_document, source_progress)
+            location, identity = converted_koreader_span
         outcome = write_shared_bookmark(
             bookmark.id, client_at=client_at, progress_percent=percentage,
             location=location, location_supplied=web_report or location is not None,
@@ -916,8 +974,16 @@ def update_book_read_status(user, book_id: int, percentage: float, *,
         # than its own old Location with the app's percentage.
         location, identity = None, None
         if unidentified_place:
+            from ...services import kobo_first_offer
             from ...services.kobo_place_gate import koreader_span
-            location, identity = koreader_span(book_id, source_document, source_progress)
+
+            try:
+                location, identity = koreader_span(
+                    book_id, source_document, source_progress, wait=SPAN_WAIT_SECONDS)
+            except TimeoutError:
+                kobo_first_offer.finish_later(user_id, book_id)
+            except Exception:
+                log.warning("Could not convert KOReader place for book %s", book_id, exc_info=True)
         outcome = device_positions.advance_kobo_bookmark(
             bookmark,
             percentage,
@@ -926,6 +992,7 @@ def update_book_read_status(user, book_id: int, percentage: float, *,
             location_value=(location or {}).get("Value"),
             location_supplied=location is not None,
             converted_span_identity=identity if location is not None else None,
+            received_at=report_received_at if unidentified_place else None,
             clock_accepts=False,
             session=ub.session,
         )
@@ -1149,6 +1216,13 @@ def record_percentage_only_progress(user_id, book_id, percentage: float,
     return outcome if _return_outcome else True
 
 
+def _position_digest(document, content_digest):
+    """Filename matching identifies the book separately from the XPointer's file."""
+    if isinstance(content_digest, str) and re.fullmatch(r"[0-9a-fA-F]{32}", content_digest):
+        return content_digest.lower()
+    return document
+
+
 def _exact_xpointer(user_id, book_id, progress_record, document):
     """XPointer of a web reader's or Kobo's position in the requesting device's file.
 
@@ -1225,7 +1299,7 @@ def _anchor_for_record(user, book_id, record):
     """
     from ...services import text_anchor
     from ...services.koreader_position import (KOREADER_LOCATION_TYPE, file_digest,
-                                               is_xpointer)
+                                               is_xpointer, recorded_fingerprint, same_text)
     from ...services.parallel import run_blocking
     try:
         user_id = user.id
@@ -1237,7 +1311,7 @@ def _anchor_for_record(user, book_id, record):
             return None
         xpointer = None
         if is_xpointer(record.progress):
-            reported = ub.session.query(ub.DeviceReadingPosition.id).join(
+            reported = ub.session.query(ub.DeviceReadingPosition.location_source).join(
                 ub.Device, ub.Device.id == ub.DeviceReadingPosition.device_id,
             ).filter(
                 ub.Device.user_id == int(user_id),
@@ -1245,9 +1319,12 @@ def _anchor_for_record(user, book_id, record):
                 ub.DeviceReadingPosition.book_id == int(book_id),
                 ub.DeviceReadingPosition.location_type == KOREADER_LOCATION_TYPE,
                 ub.DeviceReadingPosition.location_value == record.progress,
-                func.lower(ub.DeviceReadingPosition.location_source) == digest,
-            ).first()
-            xpointer = record.progress if reported is not None else None
+            ).distinct().all()
+            for (source,) in reported:
+                proof = recorded_fingerprint(book_id, source)
+                if run_blocking(lambda: same_text(epub_path, source, proof)):
+                    xpointer = record.progress
+                    break
         elif is_percentage_only(record):
             xpointer = _exact_xpointer(user_id, book_id, record, digest)
         if not xpointer:
@@ -1259,7 +1336,7 @@ def _anchor_for_record(user, book_id, record):
 
 
 def _journal_koreader_report(user_id, internal_device_id, book_id, document,
-                             progress, percentage, observed_at):
+                             progress, percentage, observed_at, named_as=None):
     """Keep this device's own report, and which file it addresses (#324).
 
     The shared row is keyed by book id, so it cannot say which file its
@@ -1271,7 +1348,7 @@ def _journal_koreader_report(user_id, internal_device_id, book_id, document,
         koreader_position.journal_report(
             ub.session, device_id=internal_device_id, book_id=book_id,
             document=document, progress=progress, percentage=percentage,
-            observed_at=observed_at,
+            observed_at=observed_at, named_as=named_as,
         )
         ub.session.commit()
     except Exception:
@@ -1425,6 +1502,7 @@ def get_progress(document: str):
             "device": "KOReader",
             "device_id": "device123",
             "timestamp": 1699564800,
+            "observed_timestamp": 1699564700,  # Optional: shared place for an identified device
             "calibre_book_id": 42,  # Optional: if matched
             "calibre_book_title": "Book Title",  # Optional
             "calibre_book_format": "EPUB",  # Optional
@@ -1449,6 +1527,13 @@ def get_progress(document: str):
         if not is_valid_key_field(document):
             raise KOSyncError(ERROR_DOCUMENT_FIELD_MISSING, "Invalid document field")
 
+        # A name from the document list stands for the book, not for a file on
+        # a reader, so whoever asks with it wants the percentage.
+        asked_for = document
+        listed_book_id = _listed_book_id(document)
+        if listed_book_id is not None:
+            document = str(listed_book_id)
+
         # Create initial response with Calibre book information if available
         response_data, book_id, book_format, book_title, _ = enrich_response_with_book_info(
             {}, document
@@ -1460,10 +1545,11 @@ def get_progress(document: str):
         # what it got before those rows existed: they are excluded from the
         # candidate set entirely, rather than returned with a null progress it
         # would report as a sync error.
-        accepts_percentage = client_accepts_percentage_only()
+        accepts_percentage = listed_book_id is not None or client_accepts_percentage_only()
         from ...services import kosync_place
         target, identified, raw_id = kosync_place.request_device(user.id)
         identified = identified and gates_enforced(user.id)
+        position_digest = _position_digest(document, request.args.get("content_digest"))
         own_served = False
         # An exact XPointer for a percentage-only row, found before deciding
         # whether to withhold it (#2783): converted into the requesting
@@ -1477,11 +1563,12 @@ def get_progress(document: str):
                     private or progress_record is None or report_wins(
                         kosync_place.position_report(own),
                         kosync_place.shared_report(progress_record))):
-                progress_record = kosync_place.own_record(target, own, raw_id, document)
+                progress_record = kosync_place.own_record(
+                    target, own, raw_id, position_digest, named_as=document)
                 own_served = True
             if progress_record is not None and is_percentage_only(progress_record) and not accepts_percentage:
                 if not own_served:
-                    exact_place = _exact_xpointer(user.id, book_id, progress_record, document)
+                    exact_place = _exact_xpointer(user.id, book_id, progress_record, position_digest)
                 if not exact_place:
                     return create_sync_response({POSITION_KINDS_AVAILABLE_FIELD: [POSITION_KIND_PERCENTAGE]})
         else:
@@ -1495,7 +1582,7 @@ def get_progress(document: str):
                 # it keeps the locator-only answer above (#1366).
                 furthest = get_progress_record(user.id, document, book_id)
                 if furthest is not None and is_percentage_only(furthest):
-                    exact_place = _exact_xpointer(user.id, book_id, furthest, document)
+                    exact_place = _exact_xpointer(user.id, book_id, furthest, position_digest)
                     if exact_place:
                         progress_record = furthest
 
@@ -1523,12 +1610,12 @@ def get_progress(document: str):
             # The web reader's or Kobo's own place, when it can be expressed
             # exactly in the very file this device holds (#324); otherwise the
             # percentage.
-            exact = exact_place or _exact_xpointer(user.id, book_id, progress_record, document)
+            exact = exact_place or _exact_xpointer(user.id, book_id, progress_record, position_digest)
             if exact:
                 progress_value, percentage_only = exact, False
 
         response_updates = {
-            "document": document,
+            "document": asked_for,
             "progress": progress_value,
             "position_kind": (POSITION_KIND_PERCENTAGE if percentage_only
                               else POSITION_KIND_LOCATOR),
@@ -1539,6 +1626,9 @@ def get_progress(document: str):
             # would serve every position hours in the future.
             "timestamp": int(_aware_datetime(progress_record.timestamp).timestamp())
         }
+        if identified and book_id and not own_served:
+            observation = effective_observation_time(kosync_place.shared_report(progress_record))
+            response_updates["observed_timestamp"] = int(observation.timestamp())
 
         response_data = {**response_data, **response_updates}
         if (book_id and POSITION_KIND_ANCHOR in _advertised_position_kinds()
@@ -1852,7 +1942,7 @@ def claim_delivery():
     try:
         data = request.get_json()
         device_name, raw_device_id = _delivery_identity(
-            data, {"device", "device_id", "free_space", "total_space"},
+            data, {"device", "device_id", "free_space", "total_space", "skip"},
         )
         device_capabilities.validate_storage(
             data.get("free_space"), data.get("total_space"),
@@ -1867,6 +1957,7 @@ def claim_delivery():
             user_id=user.id,
             device_id=internal_id,
             available_bytes=data["free_space"],
+            skip=data.get("skip"),
         )
         refusal = None
         if row is None:
@@ -2299,6 +2390,81 @@ def _nocase_key(identifier_type: str) -> str:
     return identifier_type.translate(_ASCII_LOWER)
 
 
+def visible_book_details(user, book_ids):
+    """``{book_id: {"title", "authors", "identifiers"}}`` of those books ``user`` may see.
+
+    Author names are as stored, with Calibre's "|" for a comma. Raises when the
+    user's visibility filter can't be built.
+    """
+    from ... import calibre_db
+    from ...db import Authors, books_authors_link, Books, Identifiers
+    from ...duplicates import get_common_filters
+
+    calibre_books = {}
+    if book_ids:
+        # SECURITY: constrain to books THIS user is allowed to see. The
+        # `document` value is attacker-controlled (update_progress stores any
+        # non-empty key verbatim), so without the per-user visibility filter
+        # a restricted account could seed ids 1..N and enumerate the title +
+        # authors of books hidden from it by denied tags, hidden-book, the
+        # restricted custom column, a language filter, or personal-library
+        # membership. get_common_filters delegates to CalibreDB's canonical
+        # policy with this explicit user because current_user is not populated
+        # on the Basic-auth path. strict=True makes it FAIL CLOSED — if the filter
+        # can't be built we want the enclosing except to return an error,
+        # never a silently-unrestricted dump.
+        visibility_filter = get_common_filters(user_id=user.id, strict=True)
+
+        # Chunk the id lookup so a user with a very large library (or one who
+        # has seeded many numeric progress rows) can't blow past the SQLite
+        # host's bound-parameter limit and 500 the export.
+        # Books.identifiers contributes three bound values for its reserved
+        # prefix predicate; leave room for them under this lane's 500-bind
+        # ceiling while retaining the same bounded-query behaviour.
+        _CHUNK = 497
+        for start in range(0, len(book_ids), _CHUNK):
+            chunk = book_ids[start:start + _CHUNK]
+            calibre_query = (
+                calibre_db.session.query(Books.id, Books.title, Authors.name)
+                .select_from(Books)
+                .outerjoin(books_authors_link, Books.id == books_authors_link.c.book)
+                .outerjoin(Authors, Authors.id == books_authors_link.c.author)
+                .filter(Books.id.in_(chunk))
+                .filter(visibility_filter)
+                .order_by(Books.id, Authors.sort)
+                .all()
+            )
+            matched_ids = set()
+            for book_id, title, author_name in calibre_query:
+                matched_ids.add(book_id)
+                entry = calibre_books.setdefault(
+                    book_id, {"title": title, "authors": [], "identifiers": {}}
+                )
+                # Names are accumulated as stored and un-escaped on the way
+                # out, so two rows the library keeps apart stay apart here.
+                if author_name and author_name not in entry["authors"]:
+                    entry["authors"].append(author_name)
+
+            # SECURITY: visibility_filter is not needed since matched_ids
+            # contains already visibility filtered entries only
+            if matched_ids:
+                identifier_rows = (
+                    calibre_db.session.query(
+                        Identifiers.book, Identifiers.type, Identifiers.val
+                    )
+                    .select_from(Books)
+                    .join(Books.identifiers)
+                    .filter(Books.id.in_(matched_ids))
+                    .all()
+                )
+                for book_id, identifier_type, identifier_value in identifier_rows:
+                    if identifier_type and identifier_value:
+                        calibre_books[book_id]["identifiers"][
+                            _nocase_key(identifier_type)
+                        ] = identifier_value
+    return calibre_books
+
+
 @csrf.exempt
 @kosync.route("/kosync/export", methods=["GET"])
 def export_progress():
@@ -2351,10 +2517,6 @@ def export_progress():
         )
 
     try:
-        from ... import calibre_db
-        from ...db import Authors, books_authors_link, Books, Identifiers
-        from ...duplicates import get_common_filters
-
         progress_rows = (
             ub.session.query(
                 KOSyncProgress.document,
@@ -2394,68 +2556,7 @@ def export_progress():
             if _is_ascii_book_id(row.document)
         })
 
-        calibre_books = {}
-        if book_ids:
-            # SECURITY: constrain to books THIS user is allowed to see. The
-            # `document` value is attacker-controlled (update_progress stores any
-            # non-empty key verbatim), so without the per-user visibility filter
-            # a restricted account could seed ids 1..N and enumerate the title +
-            # authors of books hidden from it by denied tags, hidden-book, the
-            # restricted custom column, a language filter, or personal-library
-            # membership. get_common_filters delegates to CalibreDB's canonical
-            # policy with this explicit user because current_user is not populated
-            # on the Basic-auth path. strict=True makes it FAIL CLOSED — if the filter
-            # can't be built we want the enclosing except to return an error,
-            # never a silently-unrestricted dump.
-            visibility_filter = get_common_filters(user_id=user.id, strict=True)
-
-            # Chunk the id lookup so a user with a very large library (or one who
-            # has seeded many numeric progress rows) can't blow past the SQLite
-            # host's bound-parameter limit and 500 the export.
-            # Books.identifiers contributes three bound values for its reserved
-            # prefix predicate; leave room for them under this lane's 500-bind
-            # ceiling while retaining the same bounded-query behaviour.
-            _CHUNK = 497
-            for start in range(0, len(book_ids), _CHUNK):
-                chunk = book_ids[start:start + _CHUNK]
-                calibre_query = (
-                    calibre_db.session.query(Books.id, Books.title, Authors.name)
-                    .select_from(Books)
-                    .outerjoin(books_authors_link, Books.id == books_authors_link.c.book)
-                    .outerjoin(Authors, Authors.id == books_authors_link.c.author)
-                    .filter(Books.id.in_(chunk))
-                    .filter(visibility_filter)
-                    .order_by(Books.id, Authors.sort)
-                    .all()
-                )
-                matched_ids = set()
-                for book_id, title, author_name in calibre_query:
-                    matched_ids.add(book_id)
-                    entry = calibre_books.setdefault(
-                        book_id, {"title": title, "authors": [], "identifiers": {}}
-                    )
-                    # Names are accumulated as stored and un-escaped on the way
-                    # out, so two rows the library keeps apart stay apart here.
-                    if author_name and author_name not in entry["authors"]:
-                        entry["authors"].append(author_name)
-
-                # SECURITY: visibility_filter is not needed since matched_ids
-                # contains already visibility filtered entries only
-                if matched_ids:
-                    identifier_rows = (
-                        calibre_db.session.query(
-                            Identifiers.book, Identifiers.type, Identifiers.val
-                        )
-                        .select_from(Books)
-                        .join(Books.identifiers)
-                        .filter(Books.id.in_(matched_ids))
-                        .all()
-                    )
-                    for book_id, identifier_type, identifier_value in identifier_rows:
-                        if identifier_type and identifier_value:
-                            calibre_books[book_id]["identifiers"][
-                                _nocase_key(identifier_type)
-                            ] = identifier_value
+        calibre_books = visible_book_details(user, book_ids)
 
         def utc_isoformat(value):
             return value.replace(tzinfo=timezone.utc).isoformat() if value else None
@@ -2497,6 +2598,19 @@ def export_progress():
     except Exception as e:
         log.error("export_progress: unexpected error: %s", e)
         return handle_sync_error(KOSyncError(ERROR_INTERNAL, "Internal server error"))
+
+
+def _removed_progress_device(user_id, device_public_id):
+    log.warning(
+        "Progress report refused: device %s of user %s was removed "
+        "from the account, so it no longer syncs",
+        device_public_id, user_id,
+    )
+    ub.session.rollback()
+    return jsonify({
+        "error": "device_inactive",
+        "message": "This device was removed from the account, so it no longer syncs",
+    }), 409
 
 
 @csrf.exempt
@@ -2631,16 +2745,7 @@ def update_progress():
         from ...services import kosync_place
         target, identified, raw_id = kosync_place.request_device(user.id, data, observe=True)
         if target is not None and not target.active:
-            log.warning(
-                "Progress report refused: device %s of user %s was removed "
-                "from the account, so it no longer syncs",
-                target.public_id, user.id,
-            )
-            ub.session.rollback()
-            return jsonify({
-                "error": "device_inactive",
-                "message": "This device was removed from the account, so it no longer syncs",
-            }), 409
+            return _removed_progress_device(user.id, target.public_id)
 
         timestamp = datetime.now(timezone.utc)
         received_at = timestamp
@@ -2664,7 +2769,9 @@ def update_progress():
         # library file, journalled under that file's digest exactly as a
         # KOReader holding it would report, so every reader that already
         # consumes such a report lands on the same words.
-        stored_progress, journal_document, journal_progress = progress, document, progress
+        stored_progress, journal_progress = progress, progress
+        journal_document = _position_digest(document, data.get("content_digest"))
+        named_as = document if journal_document != document and not percentage_push else None
         if percentage_push:
             stored_progress, journal_progress = PERCENTAGE_ONLY_LOCATOR, None
             if anchor and book_id:
@@ -2689,6 +2796,27 @@ def update_progress():
         # Unmatched documents cannot have a book journal. They and failed or
         # capped registrations retain the legacy shared path.
         gated = gates_enforced(user.id) and identified and bool(book_id)
+        converted_span = (None, None)
+        if gated and target.share_place:
+            from ...services import kobo_first_offer
+            from ...services.kobo_place_gate import koreader_span
+
+            # Span conversion yields while reading the book files. Finish it
+            # before writing through the session shared by request greenlets.
+            # Clock arbitration below still decides which report is saved.
+            device_public_id = target.public_id
+            try:
+                converted_span = koreader_span(
+                    book_id, journal_document, journal_progress, wait=SPAN_WAIT_SECONDS)
+            except TimeoutError:
+                kobo_first_offer.finish_later(user.id, book_id)
+            except Exception:
+                log.warning("Could not convert KOReader place for book %s", book_id, exc_info=True)
+            # A device can be removed or switch sharing off during the read.
+            target = ub.session.get(ub.Device, internal_device_id, populate_existing=True)
+            if target is None or not target.active:
+                return _removed_progress_device(user.id, device_public_id)
+
         private = gated and not target.share_place
         canonical_document = str(book_id or document)
         proposed_percentage = percentage_float
@@ -2700,7 +2828,7 @@ def update_progress():
             report = Report(kosync_place.client_clock(data.get("timestamp"), received_at), received_at)
             journal_accepted = kosync_place.journal(
                 target.id, book_id, journal_document,
-                journal_progress, proposed_percentage, report)
+                journal_progress, proposed_percentage, report, named_as=named_as)
             if not private:
                 current = get_progress_record(user.id, document, book_id)
                 # Converge a legacy checksum key before judging the report.
@@ -2738,8 +2866,8 @@ def update_progress():
                             update_book_read_status(user, book_id, proposed_percentage,
                                                     shared_accepted=True,
                                                     client_at=report.client_at,
-                                                    source_document=journal_document,
-                                                    source_progress=journal_progress)
+                                                    report_received_at=report.server_at,
+                                                    converted_koreader_span=converted_span)
                     except Exception:
                         log.warning("Could not mirror accepted shared place for book %s",
                                     book_id, exc_info=True)
@@ -2828,7 +2956,7 @@ def update_progress():
             if internal_device_id and book_id:
                 _journal_koreader_report(
                     user.id, internal_device_id, book_id, journal_document,
-                    journal_progress, proposed_percentage, received_at,
+                    journal_progress, proposed_percentage, received_at, named_as,
                 )
 
         # #2843: say whether this push is the place now kept for it, and
@@ -2855,6 +2983,7 @@ def update_progress():
                         user, book_id, percentage_float,
                         source_document=journal_document if unidentified_place else None,
                         source_progress=journal_progress if unidentified_place else None,
+                        report_received_at=received_at,
                         unidentified_place=unidentified_place)
                     if bookmark_outcome is not None and bookmark_outcome.percentage is not None:
                         resolved_percentage = bookmark_outcome.percentage
@@ -2963,6 +3092,7 @@ from . import crosspoint_clippings  # noqa: E402,F401
 # The KOReader library (manifest, placeholders, book files, read status).
 # Imported at the bottom for the same reason as the annotation routes above.
 from . import kosync_library  # noqa: E402,F401
+from . import kosync_documents  # noqa: E402,F401
 
 # Connecting a device with a code (pairing). Same reason again.
 from . import kosync_pairing  # noqa: E402,F401

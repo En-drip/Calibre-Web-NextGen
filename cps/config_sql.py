@@ -83,9 +83,16 @@ class _Settings(_Base):
     config_random_books = Column(Integer, default=4)
     config_authors_max = Column(Integer, default=0)
     config_read_column = Column(Integer, default=0)
+    config_page_count_column = Column(Integer, default=0)
     config_title_regex = Column(String,
                                 default=r'^(A|The|An|Der|Die|Das|Den|Ein|Eine'
                                         r'|Einen|Dem|Des|Einem|Eines|Le|La|Les|L\'|Un|Une)\s+')
+    # #3062: file authors under "Jane Austen" instead of "Austen, Jane".
+    config_author_sort_as_written = Column(Boolean, default=False)
+    # #3062: sort new books by the library's rules, not the file's sort names.
+    config_ignore_file_sort = Column(Boolean, default=False)
+    # For accounts that never chose for themselves (#3219).
+    config_hide_own_ratings = Column(Boolean, default=False)
     config_theme = Column(Integer, default=1)
 
     config_log_level = Column(SmallInteger, default=logger.DEFAULT_LOG_LEVEL)
@@ -137,6 +144,13 @@ class _Settings(_Base):
     config_acquisition_enabled = Column(
         Boolean, nullable=False, default=False, server_default=text("0"),
     )
+    config_kindle_usb_enabled = Column(Boolean, nullable=False, default=False, server_default=text("0"))
+    # Tag each web upload "user/<name>" so a shared library shows who added it (#3028).
+    config_upload_user_tag = Column(Boolean, nullable=False, default=False, server_default=text("0"))
+    # Tags every new web upload gets, separated by commas, e.g. "To review" (#3104).
+    config_upload_tags = Column(String(1024), default="")
+    # Links in everyone's sidebar, one "Name | address" per line (#1785).
+    config_sidebar_links = Column(String, default="")
     config_default_role = Column(SmallInteger, default=0)
     config_default_show = Column(SmallInteger, default=constants.ADMIN_USER_SIDEBAR)
     config_default_language = Column(String(3), default="all")
@@ -152,6 +166,8 @@ class _Settings(_Base):
     config_opds_default_locale = Column(String(8), default="")
     # Empty preserves legacy title/first-author naming. Only OPDS uses this.
     config_opds_filename_template = Column(String(1024), default="")
+    # Catalog downloads by a CrossPoint reader get pictures its screen can show.
+    config_crosspoint_pictures = Column(Boolean, default=True)
     config_columns_to_ignore = Column(String)
     # Comma-separated Calibre custom-column IDs selected by an administrator.
     # Request-time use is revalidated against the live Calibre schema.
@@ -190,6 +206,9 @@ class _Settings(_Base):
     # because it writes a cover file into a book folder without being asked.
     config_cover_generator_default_preset = Column(String, default="classic")
     config_cover_generator_auto_enabled = Column(Boolean, default=False)
+    # Import a book that has no cover without one, instead of with the picture
+    # Calibre makes up for it (#1664).
+    config_import_no_made_up_covers = Column(Boolean, default=False)
 
     # Kobo cover aspect-ratio padding. Pads server-side so the device shows
     # full-screen artwork instead of letterboxing tall publisher covers.
@@ -276,6 +295,9 @@ class _Settings(_Base):
     config_reverse_proxy_login_header_name = Column(String)
     config_allow_reverse_proxy_header_login = Column(Boolean, default=False)
     config_reverse_proxy_auto_create_users = Column(Boolean, default=False)
+    config_reverse_proxy_header_for_devices = Column(Boolean, default=False)
+    config_reverse_proxy_access_team_domain = Column(String)
+    config_reverse_proxy_access_aud = Column(String)
     config_ldap_auto_create_users = Column(Boolean, default=True)
     config_oauth_redirect_host = Column(String, default='')
     config_disable_standard_login = Column(Boolean, default=False)
@@ -526,8 +548,11 @@ class ConfigSQL(object):
         return bool(oauth_check)
 
     def get_mail_server_configured(self):
-        return bool((self.mail_server != constants.DEFAULT_MAIL_SERVER and self.mail_server_type == 0)
-                    or (self.mail_gmail_token != {} and self.mail_server_type == 1))
+        # A cleared server field is stored as "", which is no more set up than
+        # the example address a new install starts with (#3345).
+        server = (self.mail_server or "").strip()
+        return bool((server not in ("", constants.DEFAULT_MAIL_SERVER) and self.mail_server_type == 0)
+                    or (self.mail_gmail_token and self.mail_server_type == 1))
 
     def get_scheduled_task_settings(self):
         return {k: v for k, v in self.__dict__.items() if k.startswith('schedule_')}

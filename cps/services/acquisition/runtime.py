@@ -8,6 +8,7 @@ must recover with the original persisted key, even when acquisition is paused.
 from contextlib import contextmanager
 from pathlib import Path
 import sqlite3
+import traceback
 
 from sqlalchemy import MetaData, create_engine, inspect, select
 from sqlalchemy.pool import NullPool
@@ -59,25 +60,31 @@ def open_ingest_repository(app_db_path):
 
 def drain_acquisition_jobs():
     """Existing APScheduler callback; one claim and bounded transfer per run."""
-    from ... import ub, logger
-    from ...cwa_functions import get_ingest_dir
-    from ...api.acquisition import worker_available
+    from ... import constants, ub, logger
     from . import admission
+    from .availability import worker_available
     from .worker import AcquisitionWorker
     if not ub.app_DB_path or not admission.instance_enabled(ub.app_DB_path):
         return
     try:
         if not worker_available()['available']:
             return
+        # The key is made with the first source, so until then there is nothing to open.
+        if not admission.has_connections(ub.app_DB_path):
+            return
         with open_repository(ub.app_DB_path) as repository:
             worker = AcquisitionWorker(repository,
-                Path(ub.app_DB_path).parent / 'acquisition-staging', get_ingest_dir(),
+                Path(ub.app_DB_path).parent / 'acquisition-staging', constants.ingest_folder(),
                 allowed=lambda owner: admission.account_allowed(repository.engine, owner),
                 execution_allowed=lambda job: admission.job_allowed(repository.engine, job.id, job.owner_id),
                 media_allowed=lambda media: admission.format_allowed(repository.engine, media),
                 enabled=lambda: admission.instance_enabled(repository.engine))
             worker.run_once()
-    except Exception:
+    except Exception as error:
         # Decrypted adapter payloads and dependency errors can carry credentials.
         # Persisted jobs/leases remain the recovery authority after this failure.
-        logger.create().warning('Acquisition worker could not complete its current step; durable request retained')
+        # The exception type and code locations carry no values, unlike its message.
+        where = ' > '.join(f'{Path(frame.filename).name}:{frame.lineno} {frame.name}'
+                           for frame in traceback.extract_tb(error.__traceback__)[-6:])
+        logger.create().warning('Acquisition worker could not complete its current step; durable request retained '
+                                '(%s at %s)', type(error).__name__, where)

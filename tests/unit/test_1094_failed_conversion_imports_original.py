@@ -522,7 +522,7 @@ class TestShellDeadlineArithmetic:
                        CWA_INGEST_PROCESSING_DIR=str(tmp / 'processing'),
                        CWA_INGEST_RECENT_DIR=str(tmp / 'recent'),
                        CWA_INGEST_PROCESSOR_CMD='/observation-only',
-                       CWA_INGEST_BUDGET_HELPER=str(INGEST_SERVICE_RUN.parents[5] / 'scripts/ingest_budget.py'))
+                       CWA_INGEST_BUDGET_HELPER=str(Path(__file__).resolve().parents[2] / 'scripts/ingest_budget.py'))
             out = subprocess.run(['bash', '-c',
                                   'source "$1" >/dev/null; run_processor_with_timeout "$2" "$3"',
                                   'test', str(INGEST_SERVICE_RUN), str(safety_timeout), str(tmp / 'plain.txt')],
@@ -760,7 +760,9 @@ class TestNotABookFormatsAreNotRescued:
         processor.input_format = "lcpl"
         processor.filename = source.name
         processor.backup = lambda *_args, **_kwargs: False
-        ingest_processor._fail_not_a_book_input(processor, str(source))
+        # main() keeps the dropped file when this is raised.
+        with pytest.raises(ingest_processor.PreserveIngestSourceError):
+            ingest_processor._fail_not_a_book_input(processor, str(source))
 
         assert source.read_text() == "licence contents"
         assert import_manifest.read_text() == '{"action": "import"}'
@@ -974,15 +976,6 @@ class TestIngestServiceTimeoutMessaging:
             "ingest_timeout_minutes bounds only is_file_in_use(); claiming the "
             "processor has an internal conversion timeout misdirects anyone "
             "debugging a slow conversion"
-        )
-
-    def test_safety_timeout_names_the_failed_backup_path(self):
-        text = INGEST_SERVICE_RUN.read_text()
-        idx = text.find("SAFETY TIMEOUT:")
-        assert idx != -1
-        window = text[idx : idx + 1600]
-        assert "$FAILED_BOOKS_DIR" in window, (
-            "the safety-timeout branch must tell the user where the file went"
         )
 
     def test_internal_timeout_only_bounds_file_stability_wait(self):

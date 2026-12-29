@@ -5,7 +5,7 @@ import { Link, useParams, useLocation } from 'wouter';
 import {
   Copy, Download, Pencil, Star, Archive, EyeOff, Eye, Send, Highlighter, Image as ImageIcon,
   Plus, X, BookOpen, BookCheck, BookPlus, BookX, RotateCcw, Glasses, Trash2, RefreshCw,
-  TabletSmartphone, Settings, Upload as UploadIcon, ChevronDown,
+  TabletSmartphone, Usb, Check, Settings, Upload as UploadIcon, ChevronDown, Wrench, UserPlus,
 } from 'lucide-react';
 import {
   useBook, useToggleRead, useStopReading, useClearReadingPosition, useSetReadingStatus, useToggleFavorite, useToggleArchived, useToggleHidden,
@@ -13,20 +13,23 @@ import {
   useBookShelves, useShelves, useKoboTwoWayAnnotations, selectKoboTwoWayBook,
   useAddToMyLibrary, useMyLibraryRemovalImpact, useRemoveFromMyLibrary,
   useActiveDeliveryDevices, useQueueDeviceDelivery, useOtherEreaders,
-  useDeleteFormat, useConvertFormat, useAddFormat, useConversionTask,
+  useDeleteFormat, useConvertFormat, useAddFormat, useConversionTask, useAdminUsers, useChangeManagedLibrary,
 } from '../lib/queries';
+import { useDevices, useDeviceSources } from '../lib/device';
 import { authorityLabel, opaqueLabel } from '../lib/koboTwoWay';
 import { MetadataTypeahead } from '../components/MetadataTypeahead';
 import { Pill } from '../components/Pill';
 import { AddToShelf } from '../components/AddToShelf';
 import { Menu, type MenuSectionDef } from '../components/Menu';
+import { ReadingStatusPill } from '../components/ReadingStatusPill';
 import { StarRating } from '../components/StarRating';
 import { MoreByAuthor } from '../components/MoreByAuthor';
+import { HierarchicalMetadataValue } from '../components/HierarchicalMetadataValue';
 import { AUTHOR_SEPARATOR } from '../lib/authors';
 import { SpinnerCentered, Spinner } from '../components/Spinner';
 import { EmptyState } from '../components/EmptyState';
-import type { ReadingStatus, CustomColumn, CustomColumnValue, EntityRef, DeliveryDevice, OtherEreader } from '../lib/api';
-import { ApiError, resourceUrl, resourceSrcSet, TASK_FAILED, TASK_FINISHED, TASK_ENDED, TASK_CANCELLED } from '../lib/api';
+import type { CustomColumn, CustomColumnValue, EntityRef, DeliveryDevice, OtherEreader } from '../lib/api';
+import { apiGet, ApiError, apiPost, resourceUrl, resourceSrcSet, TASK_FAILED, TASK_FINISHED, TASK_ENDED, TASK_CANCELLED } from '../lib/api';
 import { useT, useI18n } from '../lib/i18n';
 import { formatCustomColumnDate, formatPublishedDate } from '../lib/customColumnDisplay';
 import { getPrimaryReadTarget, getReadTargets, withLookupMode } from '../lib/readerTarget';
@@ -34,6 +37,9 @@ import { hasRecipients, splitAddresses, toggleRecipients } from '../lib/sendReci
 import {
   canDeleteBooks, canDownloadBooks, canEditBookCover, canReadBooks, canUploadBooks,
 } from '../lib/permissions';
+import { PageLayout } from '../components/PageLayout';
+import { KeepOnDevice, KeptNote, useKeepOnDevice } from '../components/KeepOnDevice';
+import { formatBytes } from '../lib/formatBytes';
 import styles from './BookDetail.module.css';
 import { useCardActionsHidden } from '../lib/useCardActionsHidden';
 import { useReadingTagsHidden } from '../lib/useReadingTagsHidden';
@@ -41,6 +47,7 @@ import { useShelfBadgesHidden } from '../lib/useShelfBadgesHidden';
 import { BookUserNotices } from '../components/UserNotices';
 import { backTarget } from '../lib/backLink';
 import { useAnnouncer } from '../lib/a11y/announcer';
+import { managedLibraryFailureReason, managedLibrarySummary } from '../lib/bulkRemoval';
 import { useMediaQuery } from '../lib/useMediaQuery';
 import { copyText } from '../lib/clipboard';
 
@@ -56,11 +63,6 @@ import { copyText } from '../lib/clipboard';
 type LowercaseFetchPriority = { fetchpriority: 'high' | 'low' | 'auto' };
 const COVER_PRIORITY: LowercaseFetchPriority = { fetchpriority: 'high' };
 const BOOK_DETAIL_NARROW_QUERY = '(max-width: 700px)';
-
-function formatBytes(bytes: number): string {
-  const mb = bytes / (1024 * 1024);
-  return mb >= 0.1 ? `${mb.toFixed(1)} MB` : `${(bytes / 1024).toFixed(0)} KB`;
-}
 
 function formatDate(date: string): string {
   const d = new Date(date);
@@ -469,12 +471,17 @@ export function BookDetail() {
 
   const { data: book, isLoading, error } = useBook(id);
   const me = useMe().data;
+  const isAdmin = !!me?.role?.admin;
+  const managedUsers = (useAdminUsers(isAdmin).data?.items ?? [])
+    .filter((user) => isAdmin && user.library_mode === 'personal_library' && user.id !== me?.id);
+  const changeManaged = useChangeManagedLibrary();
   const selectionMode = me?.library_mode === 'personal_library';
   const inLibrary = !!book && (!selectionMode || book.in_my_library !== false);
   // A book on a public shelf can be read and downloaded, and carries the
   // reader's own notes and progress, without personal membership. Membership
   // actions (shelves, favorites, archive, removal) still require inLibrary.
   const canAccessBook = inLibrary || book?.accessible_via_public_shelf === true;
+  const keep = useKeepOnDevice(book?.id ?? 0);
   // The cover editor needs the library cover (editors) or a private cover the
   // server keeps for this book; a public shelf alone grants neither.
   const canEditCover = canEditBookCover(me, inLibrary);
@@ -531,6 +538,40 @@ export function BookDetail() {
   };
   const [deviceSendOpen, setDeviceSendOpen] = useState(false);
   const [deviceSendBanner, setDeviceSendBanner] = useState<{ ok: boolean; text: string } | null>(null);
+  // Send the book to a device plugged in over USB. The connections and the lists of what is on each
+  // device live in the app shell, so this page only asks "is it there?" and "send it".
+  const devices = useDevices();
+  // A kind with nothing connected yet still gets a button: it opens the browser's device chooser.
+  const unconnectedSources = useDeviceSources().filter((s) => !devices.some((d) => d.kind === s.kind));
+  const [usbSending, setUsbSending] = useState<{ key: string; label: string } | null>(null);
+  const [usbBanner, setUsbBanner] = useState<{ ok: boolean; text: string } | null>(null);
+  const usbPhaseLabels: Record<string, string> = {
+    connecting: t('Connecting…'), preparing: t('Preparing…'), downloading: t('Downloading…'), sending: t('Sending…'),
+  };
+  /** `key` names the button that is working; `go` connects the device when needed and sends to it. */
+  const sendOverUsb = async (
+    key: string,
+    go: (phase: (key: string) => void) => Promise<{ name: string; format: string } | null>,
+    describe: (err: unknown) => string | null,
+  ) => {
+    if (!book) return;
+    setUsbBanner(null);
+    const phase = (step: string) => setUsbSending({ key, label: usbPhaseLabels[step] ?? step });
+    try {
+      const result = await go(phase);
+      if (!result) return; // closed the device chooser
+      setUsbBanner({
+        ok: true,
+        text: t('Sent to {name} as {format}. Eject it here, then unplug it to see the book.', result),
+      });
+    } catch (err) {
+      const message = describe(err);
+      if (message === null) return; // closing the device chooser is a choice, not a failure
+      setUsbBanner({ ok: false, text: err instanceof ApiError ? err.message : message || t('Could not send to the device.') });
+    } finally {
+      setUsbSending(null);
+    }
+  };
   /* Panels opened from the gear menu need a scroll nudge: the menu item's click
      doesn't pull the page to the row the way the old in-row button's click did,
      so a panel could open under the sticky TopBar or below the fold. 'nearest'
@@ -548,18 +589,21 @@ export function BookDetail() {
   const shelfMembership = useBookShelves(id, { enabled: inLibrary }).data;
   const visibleShelves = useShelves({ enabled: inLibrary }).data;
 
-  if (isLoading) return <SpinnerCentered size={40} />;
+  // The title belongs to the cover here, so the page brings its own.
+  const layout = { ownTitle: true, back: {
+    href: bookBackTarget.href, label: bookBackTarget.isOrigin ? t('← Back') : t('← Library'), chevron: false,
+  } } as const;
+  if (isLoading) return <PageLayout {...layout}><SpinnerCentered size={40} /></PageLayout>;
   if (error || !book) {
     return (
-      <main className={styles.container}>
-        <Link href={bookBackTarget.href} className={styles.back}>
-          {bookBackTarget.isOrigin ? t('← Back') : t('← Library')}
-        </Link>
+      <PageLayout {...layout}>
         <EmptyState message={error instanceof Error ? error.message : t('Book not found.')} />
-      </main>
+      </PageLayout>
     );
   }
 
+  const readLabel = !book.web_progress || book.read ? t('Read now')
+    : `${t('Continue reading')} · ${Math.max(1, Math.round(book.web_progress))}%`;
   // Every format the browser can open. With more than one, "Read now" becomes
   // a split button: the main part keeps opening the default target and the
   // chevron lists the others. With one, the plain button below stays as is.
@@ -665,7 +709,7 @@ export function BookDetail() {
       }, testId: 'menu-clear-position',
     });
   }
-  if (inLibrary) {
+  if (inLibrary && !me?.role?.anonymous) {
     menuItems.push({
       id: 'read-toggle',
       label: book.read ? t('Mark as unread') : t('Mark as read'),
@@ -709,6 +753,37 @@ export function BookDetail() {
       label: t('Send to device'),
       icon: <TabletSmartphone size={15} />,
       onSelect: () => { setDeviceSendOpen((v) => !v); setDeviceSendBanner(null); },
+    });
+  }
+  if (keep && canAccessBook && canDownloadBooks(me) && formats.some((format) => format.toLowerCase() === 'epub')) {
+    menuItems.push({
+      id: 'keep-on-device', label: keep.label, icon: keep.icon, disabled: keep.busy, onSelect: () => { void keep.change(); },
+    });
+  }
+  for (const device of devices) {
+    const matches = device.entries.filter((entry) => entry.book?.id === book.id);
+    if (matches.length !== 1) continue;
+    const [entry] = matches;
+    const name = device.name || device.label;
+    menuItems.push({
+      id: `remove-from-${device.id}`,
+      label: t('Remove from {name}', { name }),
+      icon: <Usb size={15} />,
+      danger: true,
+      disabled: usbSending !== null || device.busy !== null,
+      onSelect: () => {
+        const file = entry.folder ? `${entry.folder}/${entry.name}` : entry.name;
+        if (!window.confirm(t('Permanently delete "{file}" from {name}?', { file, name }))) return;
+        setUsbBanner(null);
+        device.remove(entry).then(
+          () => announce(t('Removed from {name}.', { name })),
+          (err) => {
+            const message = device.describeError(err);
+            if (message !== null) setUsbBanner({ ok: false, text: message || t('Could not remove this book from the device.') });
+          },
+        );
+      },
+      testId: `menu-remove-from-${device.kind}`,
     });
   }
   if (me?.role?.edit) {
@@ -774,6 +849,24 @@ export function BookDetail() {
     });
   }
   const menuSections: MenuSectionDef[] = [{ id: 'actions', items: menuItems }];
+  if (managedUsers.length > 0) {
+    menuSections.push({
+      id: 'user-library',
+      label: t("Add to a user's library"),
+      items: managedUsers.map((user) => ({
+        id: `add-to-user-${user.id}`,
+        label: user.name,
+        icon: <UserPlus size={15} />,
+        disabled: changeManaged.isPending,
+        onSelect: () => changeManaged.mutate({ userId: user.id, operation: 'add', ids: [book.id] }, {
+          onSuccess: ({ succeededIds, failureDetails }) => announce(failureDetails.length
+            ? managedLibraryFailureReason(failureDetails[0], t)
+            : managedLibrarySummary(t, 'add', user.name, succeededIds.length, 0), { assertive: failureDetails.length > 0, show: true }),
+          onError: () => announce(t('Could not add the book. Please try again.'), { assertive: true, show: true }),
+        }),
+      })),
+    });
+  }
   // Whole-book deletion is admin-only in the SPA (operator instruction): the
   // server keeps its own delete+edit check, so this gate is the
   // discoverability layer, not the enforcement.
@@ -795,10 +888,7 @@ export function BookDetail() {
   }
 
   return (
-    <main className={styles.container}>
-      <Link href={bookBackTarget.href} className={styles.back}>
-        {bookBackTarget.isOrigin ? t('← Back') : t('← Library')}
-      </Link>
+    <PageLayout {...layout}>
 
       {/* The action row is deliberately ordered by the reader's next likely
           step: read, send, edit, organise, then compact personal state.
@@ -810,7 +900,7 @@ export function BookDetail() {
             hasOtherReadTarget ? (
               <div className={styles.readSplit} data-testid="read-split">
                 <Link href={primaryReadTarget} className={`${styles.actionPrimary} ${styles.readSplitMain}`}>
-                  {t('Read now')}
+                  {readLabel}
                 </Link>
                 <Menu
                   label={t('Choose a format to read')}
@@ -825,7 +915,7 @@ export function BookDetail() {
               </div>
             ) : (
               <Link href={primaryReadTarget} className={styles.actionPrimary}>
-                {t('Read now')}
+                {readLabel}
               </Link>
             )
           ) : null}
@@ -841,12 +931,66 @@ export function BookDetail() {
             </Link>
           )}
 
-          {canSend && <button type="button" className={styles.actionSecondary}
-            ref={sendTriggerRef} onClick={toggleSendPanel}
+          {canSend && <button type="button" className={`${styles.actionSecondary} ${styles.phoneIcon}`}
+            title={t('Send to e-reader')} ref={sendTriggerRef} onClick={toggleSendPanel}
             aria-expanded={sendOpen} aria-controls="book-send-ereader">
             <Send size={15} aria-hidden="true" focusable={false} />
-            {t('Send to e-reader')}
+            <span>{t('Send to e-reader')}</span>
           </button>}
+
+          {inLibrary && !!me?.role?.download && !me.role.anonymous && book.formats.length > 0 && (
+            <>
+              {devices.map((device) => {
+                const entry = device.onDevice(book.id);
+                const name = device.name || device.label;
+                return (
+                  <button key={device.id} type="button" className={styles.actionSecondary}
+                    data-testid={`send-to-device-${device.id}`}
+                    disabled={usbSending !== null || device.status === 'connecting' || !!entry}
+                    onClick={() => {
+                      void sendOverUsb(device.id, async (phase) => {
+                        const r = await device.send(book.id, phase);
+                        return { name: device.name || device.label, format: r.format };
+                      }, device.describeError);
+                    }}
+                    title={entry
+                      ? t('This book is already on {name}.', { name })
+                      : t('Copy this book to a device connected by USB')}>
+                    {entry ? (
+                      <><Check size={15} aria-hidden="true" focusable={false} />{t('Already on device')}</>
+                    ) : (
+                      <><Usb size={15} aria-hidden="true" focusable={false} />
+                        {usbSending?.key === device.id ? usbSending.label
+                          : devices.length > 1 ? t('Send to {name}', { name }) : t('Send to device')}</>
+                    )}
+                  </button>
+                );
+              })}
+              {unconnectedSources.map((source) => {
+                const key = `source:${source.kind}`;
+                return (
+                  <button key={key} type="button" className={styles.actionSecondary}
+                    data-testid={`send-to-device-${source.kind}`}
+                    disabled={usbSending !== null}
+                    onClick={() => {
+                      void sendOverUsb(key, async (phase) => {
+                        phase('connecting');
+                        const device = await source.connect();
+                        if (!device) return null;
+                        const r = await device.send(book.id, phase);
+                        return { name: device.name || device.label, format: r.format };
+                      }, source.describeError);
+                    }}
+                    title={t('Copy this book to a device connected by USB')}>
+                    <Usb size={15} aria-hidden="true" focusable={false} />
+                    {usbSending?.key === key ? usbSending.label
+                      : devices.length + unconnectedSources.length > 1
+                        ? t('Send to {name}', { name: source.label }) : t('Send to device')}
+                  </button>
+                );
+              })}
+            </>
+          )}
 
           {/* One visible edit action: Edit metadata for anyone allowed to edit
               the book, since that is the edit people reach for most (#2338).
@@ -854,16 +998,27 @@ export function BookDetail() {
               here. Both stay in the gear menu, and the metadata editor links
               to the cover editor too. */}
           {me?.role?.edit ? (
-            <Link href={`/book/${book.id}/edit`} className={styles.actionSecondary}
-              data-testid="edit-metadata-action">
+            <Link href={`/book/${book.id}/edit`} className={`${styles.actionSecondary} ${styles.phoneIcon}`}
+              title={t('Edit metadata')} data-testid="edit-metadata-action">
               <Pencil size={15} aria-hidden="true" focusable={false} />
-              {t('Edit metadata')}
+              <span>{t('Edit metadata')}</span>
             </Link>
           ) : canEditCover && (
-            <Link href={`/book/${book.id}/cover`} className={styles.actionSecondary}
-              data-testid="edit-cover-action">
+            <Link href={`/book/${book.id}/cover`} className={`${styles.actionSecondary} ${styles.phoneIcon}`}
+              title={t('Edit cover')} data-testid="edit-cover-action">
               <ImageIcon size={15} aria-hidden="true" focusable={false} />
-              {t('Edit cover')}
+              <span>{t('Edit cover')}</span>
+            </Link>
+          )}
+
+          {/* Only a book that has highlights gets the square. It stands before the wide shelf button,
+              so on a phone it stays in the top row (#882). */}
+          {canAccessBook && !!book.annotation_count && (
+            <Link href={`/book/${book.id}/annotations`} className={`${styles.actionIcon} ${styles.highlights}`}
+              aria-label={t('View highlights, {count} saved annotations', { count: book.annotation_count })}
+              title={t('View highlights')} data-testid="highlights-action">
+              <Highlighter size={17} aria-hidden="true" focusable={false} />
+              <span aria-hidden="true">{book.annotation_count}</span>
             </Link>
           )}
 
@@ -918,6 +1073,11 @@ export function BookDetail() {
       {/* Send-to-e-reader / send-to-device panels (opened from the action row),
           directly under the row that opens them. */}
       <div ref={sendPanelWrapRef} className={styles.sendPanelWrap}>
+        {usbBanner && (
+          <p className={usbBanner.ok ? styles.sendOk : styles.sendErr} role="status" data-testid="send-to-device-status">
+            {usbBanner.text}
+          </p>
+        )}
         {sendOpen && (
         <SendPanel
           key={`${id}:${me?.id}:${formatsKey}`}
@@ -1035,80 +1195,39 @@ export function BookDetail() {
             {/* Rating — star parity with the classic detail page. Calibre stores
                 0–10 (half-star granularity); null means unrated (no stars shown,
                 not zero stars). */}
-            {me && !me.role?.anonymous && <PersonalRating key={`${me.id}:${book.id}`} bookId={book.id} accountId={me.id} />}
             {me?.preferences?.show_library_rating !== false && book.rating != null && book.rating > 0 && (
               <div className={styles.rating}>
                 <span>{t('Library rating')}</span>
                 <StarRating rating={book.rating} size={16} />
               </div>
             )}
-            {inLibrary && !me?.role?.anonymous && (
-              <div className={styles.readingStatusControl}>
-                <label htmlFor="reading-status">{t('Reading status')}</label>
-                <select id="reading-status"
-                  value={book.read_status ?? (book.read ? 'finished' : book.in_progress ? 'in_progress' : 'unread')}
-                  disabled={setReadingStatus.isPending}
-                  aria-invalid={setReadingStatus.isError || undefined}
-                  aria-describedby={`reading-status-help${setReadingStatus.isError ? ' reading-status-error' : ''}`}
-                  onChange={e => setReadingStatus.mutate(e.target.value as ReadingStatus)}>
-                  <option value="unread">{t('Unread')}</option>
-                  <option value="finished">{t('Finished')}</option>
-                  <option value="in_progress">{t('Currently reading')}</option>
-                  <option value="did_not_finish">{t('Did not finish')}</option>
-                  <option value="on_hold">{t('On hold')}</option>
-                </select>
-                <p id="reading-status-help">{t('Did not finish and On hold keep your reading position.')}</p>
-                <p role="status">{setReadingStatus.isPending ? t('Saving…') : setReadingStatus.isSuccess ? t('Reading status updated') : ''}</p>
-                {setReadingStatus.isError && <p id="reading-status-error" role="alert">{t('Could not update reading status. Please try again.')}</p>}
-              </div>
+            {canAccessBook && (
+              <ReadingStatusPill book={book} change={inLibrary && !me?.role?.anonymous ? setReadingStatus : undefined} />
             )}
-            {/* Passive read state — the gear menu's "Mark as unread" is the
-                control; this badge is the visible "already read" marker the
-                action row's toggle used to double as. The plain 'Read' msgid
-                keeps locales that translate it (Dutch: "Gelezen ✓") correct. */}
-            {inLibrary && book.read && (
-              <p className={styles.readState} data-testid="book-read-badge">
-                <BookCheck size={14} aria-hidden="true" focusable={false} />
-                {`${t('Read')} ✓`}
-              </p>
-            )}
-            {/* Passive "currently reading" marker (fork #634) — mirrors the classic
-                detail page. Sync-driven display only; the gear menu's read/unread
-                item stays a 2-state control. Shows the synced percent when known. */}
-            {canAccessBook && book.in_progress && (
-              <div className={styles.readProgressWrap}>
-                <p className={styles.currentlyReading}>
-                  <BookOpen size={14} aria-hidden="true" focusable={false} />
-                  {book.kosync_progress != null
-                    ? `${t('Currently reading')} · ${Math.round(book.kosync_progress)}%`
-                    : t('Currently reading')}
-                </p>
-                {book.kosync_progress != null && (
-                  <div className={styles.readProgress} role="progressbar"
-                    aria-label={t('Reading progress')} aria-valuemin={0} aria-valuemax={100}
-                    aria-valuenow={Math.round(book.kosync_progress)}>
-                    <span style={{ width: `${Math.max(0, Math.min(100, book.kosync_progress))}%` }} />
-                  </div>
-                )}
+            {canAccessBook && book.in_progress && book.kosync_progress != null && (
+              <div className={styles.readProgress} role="progressbar"
+                aria-label={t('Reading progress')} aria-valuemin={0} aria-valuemax={100}
+                aria-valuenow={Math.round(book.kosync_progress)}>
+                <span style={{ width: `${Math.max(0, Math.min(100, book.kosync_progress))}%` }} />
               </div>
             )}
           </div>
 
-          {/* Description — in the DOM directly under the title/author header,
-              because on a phone that is where it belongs (#1828): the thing the
-              page is about comes before the controls and the attribute list.
-              Desktop keeps its long-standing in-column order (description last)
-              via `order` in the stylesheet; the visible action row leads the
-              whole page above the layout grid on both viewports. */}
+          {/* Description directly under the title and author, then tags, the
+              reader's own rating and review, and the attribute list last, on
+              every screen size (#1828). */}
           {book.description_html && (
             <DescriptionBlock html={book.description_html} bookId={book.id} />
           )}
 
-          {me && !me.role?.anonymous && <BookReview key={`${me.id}:${book.id}`} bookId={book.id} accountId={me.id} />}
-
           {/* Tags — inline add/remove for editors (fork #572), read-only links
               otherwise. */}
           <TagEditor bookId={book.id} tags={book.tags} canEdit={!!me?.role?.edit} />
+
+          {me && !me.role?.anonymous && me.preferences?.show_personal_rating_and_review !== false && <>
+            <PersonalRating key={`rating:${me.id}:${book.id}`} bookId={book.id} accountId={me.id} />
+            <BookReview key={`review:${me.id}:${book.id}`} bookId={book.id} accountId={me.id} />
+          </>}
 
           {/* Metadata definition list */}
           <dl className={styles.meta}>
@@ -1206,7 +1325,7 @@ export function BookDetail() {
               if (!inLibrary || !twoWay.data?.enabled || !twoWayBook) return null;
               return (
                 <>
-                  <dt className={styles.metaLabel}>{t('Kobo two-way sync')}</dt>
+                  <dt className={styles.metaLabel}>{t('Kobo highlight restore')}</dt>
                   <dd className={styles.metaValue}>
                     <Link href="/account" className={styles.metaLink}>
                       {authorityLabel(t, twoWayBook, twoWay.data.scope)}
@@ -1244,6 +1363,10 @@ export function BookDetail() {
                       // eslint-disable-next-line react/no-danger
                       dangerouslySetInnerHTML={{ __html: column.values[0].value_html }}
                     />
+                  ) : column.hierarchical
+                    && (column.datatype === 'text' || column.datatype === 'enumeration') ? (
+                    <HierarchicalMetadataValue column={column} linkClassName={styles.metaLink}
+                      browsable={column.browsable === true && inLibrary && !book.archived && !book.hidden} />
                   ) : column.values
                     .map((entry) => formatCustomValue(column, entry, t('Yes'), t('No'), locale))
                     .filter(Boolean)
@@ -1276,7 +1399,7 @@ export function BookDetail() {
           delete/convert/add-format controls that used to sit at the foot of
           the edit-metadata page. Last on the page by design. */}
       <FilesSection id={id} canAccessBook={canAccessBook} />
-    </main>
+    </PageLayout>
   );
 }
 
@@ -1299,6 +1422,8 @@ function FilesSection({ id, canAccessBook }: { id: string; canAccessBook: boolea
   const [converting, setConverting] = useState<{ taskId: string; to: string; at: number } | null>(null);
   const { task: conversion, gone: conversionGone } = useConversionTask(
     id, converting?.taskId ?? null, converting?.at);
+  const [repairing, setRepairing] = useState(false);
+  const keep = useKeepOnDevice(Number(id));
   const conversionStat = conversion?.stat;
   useEffect(() => {
     if (!converting) return;
@@ -1350,6 +1475,26 @@ function FilesSection({ id, canAccessBook }: { id: string; canAccessBook: boolea
     e.target.value = '';
   };
 
+  // The job behind Admin ▸ Tools ▸ Repair EPUB files, for this one book.
+  const repair = async () => {
+    setMsg(null);
+    setRepairing(true);
+    try {
+      await apiPost('/cwa-epub-fixer/run-book', { book_id: id });
+      let job: { running: boolean; log: string } | undefined;
+      do {
+        await new Promise((resolve) => { setTimeout(resolve, 1500); });
+        job = (await apiGet<{ jobs: { key: string; running: boolean; log: string }[] }>('/api/v1/admin/tools')).jobs.find(({ key }) => key === 'repair');
+      } while (job?.running);
+      const fixed = Number(job?.log.match(/(\d+) issues fixed/)?.[1] ?? 0);
+      setMsg(fixed > 0 ? { ok: true, text: t('The EPUB is repaired. Problems fixed: {n}.', { n: fixed }) }
+        : job?.log.includes('No issues found') ? { ok: true, text: t('Nothing to repair in this EPUB.') }
+          : { ok: false, text: t('The EPUB could not be repaired. Admin ▸ Tools shows why.') });
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof ApiError ? err.message : t('The EPUB could not be repaired. Admin ▸ Tools shows why.') });
+    } finally { setRepairing(false); }
+  };
+
   const onConvert = (e: React.FormEvent) => {
     e.preventDefault();
     setMsg(null);
@@ -1389,6 +1534,14 @@ function FilesSection({ id, canAccessBook }: { id: string; canAccessBook: boolea
                 {t('Download')}
               </a>
             )}
+            {canDownload && f.format.toUpperCase() === 'EPUB' && <KeepOnDevice keep={keep} className={styles.fileAction} />}
+            {me?.role?.admin && f.format.toUpperCase() === 'EPUB' && (
+              <button type="button" className={styles.fileAction} disabled={repairing} onClick={() => { void repair(); }}
+                title={t('Fixes faults that make a Kindle refuse a book or show it wrong.')}>
+                <Wrench size={14} aria-hidden="true" focusable={false} />
+                {repairing ? t('Repairing…') : t('Repair')}
+              </button>
+            )}
             {canDelete && (
               <button type="button" className={`${styles.fileAction} ${styles.fileDelete}`}
                 onClick={() => {
@@ -1414,6 +1567,8 @@ function FilesSection({ id, canAccessBook }: { id: string; canAccessBook: boolea
           </li>
         ))}
       </ul>
+      <p className={msg ? (msg.ok ? styles.fileMsgOk : styles.fileMsgErr) : undefined} role="status">{msg?.text}</p>
+      <KeptNote id={book.id} className={styles.fileNote} />
       {canDelete && (
         <p className={styles.fileNote}>
           {t('The book record, metadata, shelves, and reading state stay available. If this is the last format, you can add a replacement later.')}
@@ -1453,7 +1608,6 @@ function FilesSection({ id, canAccessBook }: { id: string; canAccessBook: boolea
           <input type="file" className={styles.fileInput} onChange={onAddFormat} disabled={addFormat.isPending} />
         </label>
       )}
-      <span className={msg ? (msg.ok ? styles.fileMsgOk : styles.fileMsgErr) : undefined} role="status">{msg?.text}</span>
     </section>
   );
 }

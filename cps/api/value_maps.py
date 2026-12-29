@@ -4,6 +4,7 @@
 
 GET    /api/v1/admin/value-maps/<field>          rules, library values, live preview, history
 PUT    /api/v1/admin/value-maps/<field>          replace the rules (also the import)
+PUT    /api/v1/admin/value-maps/<field>/new-values  what the rules do to new books and fetched metadata
 POST   /api/v1/admin/value-maps/<field>/preview  store the live preview as a change set
 GET    /api/v1/admin/change-sets/<id>            one change set with its rows
 POST   /api/v1/admin/change-sets/<id>/apply      apply it, per-book results
@@ -25,7 +26,10 @@ from ..services import value_map as vm
 from ..services.calibre_db_lock import metadata_db_write_lock
 from ..usermanagement import login_required_if_no_ano
 
-HISTORY_LIMIT = 10
+HISTORY_LIMIT = 20
+# Sets this page lists and can undo: its own runs, and Tags page edits
+# (recorded by cps/api/browse.py).
+SOURCES = ("cleanup", "tags_page")
 
 
 def _err(code, message, status):
@@ -42,12 +46,16 @@ def _guard(field=None):
     return None
 
 
+def _settings():
+    try:
+        return load_cwa_db().CWA_DB().get_cwa_settings()
+    except Exception:
+        return {}
+
+
 def _files_rewritten():
     """Whether queued changes reach the book files (#1374): enforcement on."""
-    try:
-        return bool(load_cwa_db().CWA_DB().get_cwa_settings().get("auto_metadata_enforcement", False))
-    except Exception:
-        return False
+    return bool(_settings().get("auto_metadata_enforcement", False))
 
 
 def _rules(field):
@@ -68,17 +76,18 @@ def _live_preview(field, value_map):
 
 
 def _history(field):
+    in_field = (ub.session.query(ub.MetadataChange.set_id).filter(ub.MetadataChange.field == field)
+                .union(ub.session.query(ub.MetadataRuleChange.set_id)
+                       .filter(ub.MetadataRuleChange.field == field)))
     sets = (ub.session.query(ub.MetadataChangeSet)
-            .filter(ub.MetadataChangeSet.source == "cleanup",
+            .filter(ub.MetadataChangeSet.source.in_(SOURCES),
                     ub.MetadataChangeSet.status != "proposed",
-                    ub.MetadataChangeSet.id.in_(
-                        ub.session.query(ub.MetadataChange.set_id)
-                        .filter(ub.MetadataChange.field == field)))
+                    ub.MetadataChangeSet.id.in_(in_field))
             .order_by(ub.MetadataChangeSet.id.desc()).limit(HISTORY_LIMIT).all())
     out = []
     for change_set in sets:
-        summary = cs.summary(ub.session, calibre_db.session, change_set)
-        summary.pop("changes")
+        summary = cs.overview(ub.session, change_set)
+        summary["books"] = sum(summary["counts"].values())
         out.append(summary)
     return out
 
@@ -104,6 +113,7 @@ def _state(field):
         "changes": changes,
         "history": _history(field),
         "files_rewritten": _files_rewritten(),
+        "new_values": vm.new_values_mode(_settings()),
     }
 
 
@@ -134,18 +144,37 @@ def value_map_replace(field):
         return jsonify({"error": {"code": "invalid_rules", "message": "Some rules are not valid",
                                   "details": errors}}), 400
     now = datetime.now(timezone.utc)
-    try:
-        (ub.session.query(ub.MetadataValueRule)
-         .filter(ub.MetadataValueRule.field == field).delete())
-        for rule in rules:
-            ub.session.add(ub.MetadataValueRule(
-                field=field, incoming=rule["incoming"], incoming_key=rule["incoming_key"],
-                targets=rule["targets"], updated_by=current_user.id, updated_at=now))
-        ub.session.commit()
-    except Exception:
-        ub.session.rollback()
-        raise
+    # The same lock as Undo and the Tags page, which check a rule and then write it.
+    with metadata_db_write_lock():
+        try:
+            (ub.session.query(ub.MetadataValueRule)
+             .filter(ub.MetadataValueRule.field == field).delete())
+            for rule in rules:
+                ub.session.add(ub.MetadataValueRule(
+                    field=field, incoming=rule["incoming"], incoming_key=rule["incoming_key"],
+                    targets=rule["targets"], updated_by=current_user.id, updated_at=now))
+            ub.session.commit()
+        except Exception:
+            ub.session.rollback()
+            raise
     return jsonify(_state(field))
+
+
+@api_v1.route("/admin/value-maps/<field>/new-values", methods=["PUT"])
+@login_required_if_no_ano
+def value_map_new_values(field):
+    guard = _guard(field)
+    if guard is not None:
+        return guard
+    payload = request.get_json(silent=True)
+    mode = payload.get("mode") if isinstance(payload, dict) else None
+    if mode not in vm.NEW_VALUES_MODES:
+        return _err("invalid_request", "mode must be one of: " + ", ".join(vm.NEW_VALUES_MODES), 400)
+    load_cwa_db().CWA_DB().update_cwa_settings({vm.NEW_VALUES_SETTING: mode})
+    # update_cwa_settings only logs a write that failed, so read it back.
+    if _settings().get(vm.NEW_VALUES_SETTING) != mode:
+        return _err("not_saved", "The setting could not be saved", 500)
+    return jsonify({"new_values": mode})
 
 
 @api_v1.route("/admin/value-maps/<field>/preview", methods=["POST"])
@@ -173,7 +202,7 @@ def value_map_preview(field):
 
 def _load_set(set_id):
     change_set = ub.session.get(ub.MetadataChangeSet, set_id)
-    if change_set is None or change_set.source != "cleanup":
+    if change_set is None or change_set.source not in SOURCES:
         return None
     return change_set
 
@@ -216,11 +245,12 @@ def _run(set_id, action):
             if action == "apply":
                 result = cs.apply(ub.session, calibre_db.session, set_id, exclude=exclude, **hooks)
             else:
-                result = cs.undo(ub.session, calibre_db.session, set_id, **hooks)
+                result = cs.undo(ub.session, calibre_db.session, set_id, user_id=current_user.id, **hooks)
     except ValueError as error:
         return _err("conflict", str(error), 409)
-    first = ub.session.query(ub.MetadataChange).filter(ub.MetadataChange.set_id == set_id).first()
-    field = first.field if first is not None else "tags"
+    first = (ub.session.query(ub.MetadataChange.field).filter(ub.MetadataChange.set_id == set_id).first()
+             or ub.session.query(ub.MetadataRuleChange.field).filter(ub.MetadataRuleChange.set_id == set_id).first())
+    field = first[0] if first is not None else "tags"
     return jsonify({
         **result,
         "files_rewritten": _files_rewritten(),

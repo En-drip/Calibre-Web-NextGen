@@ -65,9 +65,10 @@ test('a series with only one book stays an individual book entry', () => {
 
 test('mobile catalog CSS pins explicit grid columns for expanded series groups', () => {
   const css = readFileSync(new URL('../src/pages/Catalog.module.css', import.meta.url), 'utf8');
-  const mobileStart = css.indexOf('@media (max-width: 600px)');
-  assert.notEqual(mobileStart, -1, 'expected mobile media query in Catalog.module.css');
-  const mobileBlock = css.slice(mobileStart, mobileStart + 700);
+  // The file has more than one phone block; find the one that sets the grid's tracks.
+  const mobileBlock = css.split('@media ').find((block) =>
+    block.startsWith('(max-width: 600px)') && block.includes('.grid.density_comfortable')) ?? '';
+  assert.notEqual(mobileBlock, '', 'expected the mobile grid media query in Catalog.module.css');
   assert.match(mobileBlock, /\.seriesGroupBooks\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
   assert.match(mobileBlock, /\.grid\.density_compact\s*\.seriesGroupBooks/);
   assert.match(mobileBlock, /\.grid\.density_dense\s*\.seriesGroupBooks/);

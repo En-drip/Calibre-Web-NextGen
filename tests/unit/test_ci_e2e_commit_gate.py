@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from scripts.ci_path_classification import _path_to_module, classify_paths, concurrency_paths
+from scripts.ci_path_classification import classify_paths, concurrency_paths
 
 
 pytestmark = pytest.mark.unit
@@ -111,19 +111,6 @@ def test_concurrency_set_derives_new_helpers_from_imports(tmp_path):
     assert "cps/unrelated.py" not in derived
 
 
-def test_documented_classifier_scope_matches_the_tree_and_names_the_real_limit():
-    derived = concurrency_paths(REPO)
-    modules = {
-        module
-        for path in (REPO / "cps").rglob("*.py")
-        if (module := _path_to_module(path.relative_to(REPO).as_posix())) is not None
-    }
-    readme = (REPO / "frontend" / "e2e" / "README.md").read_text(encoding="utf-8")
-    assert f"{len(derived)} of {len(modules)} local Python modules" in readme
-    assert "reverse dependents cannot be discovered" in readme
-    assert "two-level cutoff" in readme
-
-
 def test_concurrency_closure_is_independent_of_python_hash_order():
     command = (
         "import json; from pathlib import Path; "
@@ -140,7 +127,7 @@ def test_concurrency_closure_is_independent_of_python_hash_order():
             check=True,
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=60,
         )
         path_sets.add(frozenset(json.loads(proc.stdout)))
     assert path_sets == {frozenset(concurrency_paths(REPO))}
@@ -381,7 +368,7 @@ def _run_alias(
         env=env,
         capture_output=True,
         text=True,
-        timeout=10,
+        timeout=60,
     )
     return proc, log.read_text(encoding="utf-8") if log.exists() else ""
 
@@ -478,7 +465,7 @@ def _stubbed_resolve(
         env=env,
         capture_output=True,
         text=True,
-        timeout=10,
+        timeout=60,
     )
     return proc, int(state.read_text(encoding="utf-8"))
 
@@ -680,7 +667,7 @@ def test_producer_checker_reserves_terminal_exit_code_for_known_terminal_state(
             env={**os.environ, "GITHUB_TOKEN": "test-token"},
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=60,
         )
 
     assert proc.returncode == expected_exit

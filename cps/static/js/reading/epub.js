@@ -26,6 +26,59 @@ var reader;
         });
     }
 
+    /*
+     * epub.js cuts text into words at spaces only and measures the exact
+     * character a saved place points at. Where the book's file breaks its
+     * lines, a page's first word is saved as the line break before it, which is
+     * drawn at the end of the previous page, so the book reopened a page early.
+     * Cut at any white space, and measure the first character that is not.
+     * The new reader has the same in frontend/src/lib/reader/epubPlaces.ts.
+     */
+    function keepPlacesOnTheirPage(contents) {
+        var proto = Object.getPrototypeOf(contents);
+        var locationOf = proto.locationOf;
+        if (typeof locationOf === 'function' && !proto.cwngPlaces) {
+            proto.cwngPlaces = true;
+            proto.locationOf = function (target, ignoreClass) {
+                try {
+                    var place = /^epubcfi\(/.test(target) && this.range(target, ignoreClass);
+                    var node = place && place.startContainer;
+                    if (node && node.nodeType === 3) {
+                        var skipped = node.data.slice(place.startOffset).search(/\S/);
+                        if (skipped >= 0) {
+                            var at = place.startOffset + skipped;
+                            var character = this.document.createRange();
+                            character.setStart(node, at);
+                            character.setEnd(node, at + (/[\uD800-\uDBFF]/.test(node.data[at]) ? 2 : 1));
+                            var box = character.getBoundingClientRect();
+                            if (box.width || box.height) { return { left: box.left, top: box.top }; }
+                        }
+                    }
+                } catch (e) { /* epub.js has its own answer for a place it can't find */ }
+                return locationOf.call(this, target, ignoreClass);
+            };
+        }
+        var mapping = reader.rendition.manager && reader.rendition.manager.mapping;
+        var words = mapping && Object.getPrototypeOf(mapping);
+        if (words && typeof words.splitTextNodeIntoRanges === 'function' && !words.cwngPlaces) {
+            words.cwngPlaces = true;
+            var split = words.splitTextNodeIntoRanges;
+            words.splitTextNodeIntoRanges = function (node) {
+                var ranges = [], word, find = /\S+/g;
+                while (node.nodeType === 3 && (word = find.exec(node.data))) {
+                    var range = node.ownerDocument.createRange();
+                    range.setStart(node, word.index);
+                    range.setEnd(node, find.lastIndex);
+                    ranges.push(range);
+                }
+                return ranges.length ? ranges : split.apply(this, arguments);
+            };
+        }
+    }
+    if (reader && reader.rendition && reader.rendition.hooks && reader.rendition.hooks.content) {
+        reader.rendition.hooks.content.register(keepPlacesOnTheirPage);
+    }
+
     function showReaderError(message, error) {
         try {
             console.error(message, error || "");
@@ -56,6 +109,28 @@ var reader;
         reader.rendition.on("loaderror", function(error) {
             showReaderError("Unable to load this EPUB resource.", error);
         });
+    }
+
+    /*
+     * Land where a jump was aimed. epub.js finds the place inside a chapter it
+     * has just loaded before the reader's own text size is applied, so a note,
+     * contents entry, highlight or saved position came out pages too early at
+     * any size but 100%. By the time display() resolves the size is in place,
+     * and the same call again finds the right page.
+     */
+    if (reader && reader.rendition && typeof reader.rendition.display === 'function') {
+        var displayOnce = reader.rendition.display;
+        var displayCalls = 0;
+        reader.rendition.display = function (target) {
+            var rendition = this;
+            var call = ++displayCalls;
+            var shown = displayOnce.apply(rendition, arguments);
+            if (typeof target !== 'string' || !/#|^epubcfi\(/.test(target) ||
+                !shown || typeof shown.then !== 'function') { return shown; }
+            return shown.then(function (section) {
+                return call === displayCalls ? displayOnce.call(rendition, target) : section;
+            });
+        };
     }
 
     Object.keys(themes).forEach(function (theme) {
@@ -232,6 +307,8 @@ var reader;
      *   2. A capture-phase click listener (addEventListener, never onclick) for
      *      the engines that do deliver a click — it routes the link through the
      *      rendition instead, which is what a reader expects a footnote to do.
+     *
+     * Neither makes a link work in Safari; syncLinkHits below does that.
      */
     function readerAnchorFrom(node) {
         while (node && node.nodeType === 1) {
@@ -256,30 +333,109 @@ var reader;
             if (!anchor) { return; }
             ev.preventDefault();
             ev.stopPropagation();
-            var raw = (anchor.getAttribute('href') || '').trim();
-            var scheme = /^([a-z][a-z0-9+.-]*):/i.exec(raw);
-            if (scheme) {
-                // Only web and contact schemes leave; javascript:/data: never do.
-                if (/^(https?|mailto|tel|sms)$/i.test(scheme[1])) {
-                    window.open(raw, '_blank', 'noopener,noreferrer');
-                }
-                return;
-            }
-            try {
-                var resolved = new URL(anchor.href);
-                var target = reader.book.path.relative(resolved.pathname) +
-                    (resolved.hash || '');
-                reader.rendition.display(target)["catch"](function () {
-                    reader.rendition.display(reader.book.path.relative(resolved.pathname));
-                });
-            } catch (e) { /* an unresolvable link simply does nothing */ }
+            followReaderLink(anchor);
         }, true);
+    }
+    function followReaderLink(anchor) {
+        var raw = (anchor.getAttribute('href') || '').trim();
+        var scheme = /^([a-z][a-z0-9+.-]*):/i.exec(raw);
+        if (scheme) {
+            // Only web and contact schemes leave; javascript:/data: never do.
+            if (/^(https?|mailto|tel|sms)$/i.test(scheme[1])) {
+                window.open(raw, '_blank', 'noopener,noreferrer');
+            }
+            return;
+        }
+        try {
+            var resolved = new URL(anchor.href);
+            var documentOnly = reader.book.path.relative(resolved.pathname);
+            reader.rendition.display(documentOnly + (resolved.hash || ''))["catch"](function () {
+                reader.rendition.display(documentOnly);
+            });
+        } catch (e) { /* an unresolvable link simply does nothing */ }
+    }
+
+    /*
+     * Safari never delivers the click above, so on its own that listener leaves
+     * every footnote dead there. Activation is therefore also taken in THIS
+     * document: an invisible button sits over each link on the visible page.
+     * The new reader does the same (syncLinkHits in frontend/src/pages/Reader.tsx).
+     */
+    var LINK_HIT_MIN_PX = 24;
+    var linkLayer = null;
+    var linkTimers = [];
+    function syncLinkHits() {
+        var viewer = document.getElementById('viewer');
+        if (!viewer) { return; }
+        if (!linkLayer || linkLayer.parentNode !== viewer) {
+            linkLayer = document.createElement('div');
+            linkLayer.id = 'reader-link-hits';
+            viewer.appendChild(linkLayer);
+        }
+        var page = viewer.getBoundingClientRect();
+        var hits = document.createDocumentFragment();
+        var list = [];
+        try { list = reader.rendition.getContents() || []; } catch (e) { list = []; }
+        list.forEach(function (contents) {
+            var doc = contents && contents.document;
+            var frame = doc && doc.defaultView && doc.defaultView.frameElement;
+            if (!frame) { return; }
+            var origin = frame.getBoundingClientRect();
+            Array.prototype.forEach.call(doc.querySelectorAll('a[href]'), function (anchor) {
+                Array.prototype.forEach.call(anchor.getClientRects(), function (rect) {
+                    var left = origin.left + rect.left - page.left;
+                    var top = origin.top + rect.top - page.top;
+                    // The frame holds the whole chapter in columns, so most
+                    // links are on another page. Those get no button.
+                    if (rect.width <= 0 || rect.height <= 0 ||
+                        left + rect.width <= 0 || left >= page.width ||
+                        top + rect.height <= 0 || top >= page.height) { return; }
+                    var padX = Math.max(0, (LINK_HIT_MIN_PX - rect.width) / 2);
+                    var padY = Math.max(0, (LINK_HIT_MIN_PX - rect.height) / 2);
+                    var hit = document.createElement('button');
+                    hit.type = 'button';
+                    hit.className = 'reader-link-hit';
+                    hit.setAttribute('aria-label',
+                        (anchor.textContent || '').replace(/\s+/g, ' ').trim() ||
+                        anchor.getAttribute('title') || anchor.getAttribute('href'));
+                    hit.style.left = (left - padX) + 'px';
+                    hit.style.top = (top - padY) + 'px';
+                    hit.style.width = (rect.width + padX * 2) + 'px';
+                    hit.style.height = (rect.height + padY * 2) + 'px';
+                    hit.addEventListener('click', function () { followReaderLink(anchor); });
+                    hits.appendChild(hit);
+                });
+            });
+        });
+        linkLayer.textContent = '';
+        linkLayer.appendChild(hits);
+    }
+    // The page settles over a few frames after a turn or a type change (late
+    // fonts and images move it again), so measure a few times, not once. The
+    // old buttons go first: they would sit over the wrong words.
+    function scheduleLinkSync() {
+        linkTimers.forEach(clearTimeout);
+        if (linkLayer) { linkLayer.textContent = ''; }
+        linkTimers = [30, 200, 600, 1500].map(function (delay) {
+            return setTimeout(syncLinkHits, delay);
+        });
     }
     if (reader && reader.rendition && typeof reader.rendition.on === 'function') {
         reader.rendition.on('rendered', function () {
             var list = [];
             try { list = reader.rendition.getContents() || []; } catch (e) { list = []; }
             list.forEach(interceptReaderLinks);
+        });
+        ['rendered', 'relocated', 'resized'].forEach(function (name) {
+            reader.rendition.on(name, scheduleLinkSync);
+        });
+        window.addEventListener('resize', scheduleLinkSync);
+        // Turning a page scrolls epub.js's container; scroll events don't bubble.
+        document.getElementById('viewer').addEventListener('scroll', scheduleLinkSync, true);
+        // Font, size, margin, line height and spread all move the words.
+        var settingsModal = document.getElementById('settings-modal');
+        ['input', 'change', 'click'].forEach(function (name) {
+            if (settingsModal) { settingsModal.addEventListener(name, scheduleLinkSync); }
         });
     }
 

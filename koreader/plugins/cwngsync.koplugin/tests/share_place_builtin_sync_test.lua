@@ -57,6 +57,9 @@ startup.server='https://other.invalid'
 assert(not Guard.check(startup),'another CWNG server does not control the old builtin endpoint')
 queued(); assert(pulls==3,'the installed wrapper leaves a different endpoint alone')
 
+-- main.lua's functions run here on their own, without its requires.
+Reach = { tryNow = function() end }
+
 local Capabilities=require('server_capabilities')
 local settings={server='https://cwng.invalid'}
 for _, body in ipairs({{share_place_gates=true},{share_place_gates=false},{},{share_place_gates='true'}}) do
@@ -104,7 +107,7 @@ for _, authenticate in ipairs({login,connect}) do
         checkBuiltinProgressSync=check,registerEvents=function() end,onlineSoon=function() end,
         isConfigured=function(self) return self.settings.password ~= nil end,
         readPending=function() end,prepareConnectionChange=function() end,
-        applyReaderDefaults=function() end,syncLibrary=function() end}
+        applyReaderDefaults=function() end,syncLibrary=function() end,signInAccepted=function() end}
     for _, reply in ipairs({{share_place_gates=true},{share_place_gates=false},{},{share_place_gates='true'}}) do
         body=reply; authorized=true; saved=nil; guarded=nil
         if authenticate==connect then

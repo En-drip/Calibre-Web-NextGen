@@ -212,9 +212,15 @@ def advance_kobo_bookmark(
     equal_accepts=False,
     preserve_clock_when_missing=False,
     block_lower_at_or_below=None,
+    received_at=None,
     session=None,
 ):
-    """Apply the shared SQL arbiter to the resolved Kobo bookmark carrier."""
+    """Apply the shared SQL arbiter to the resolved Kobo bookmark carrier.
+
+    ``received_at`` is the receipt of the report being mirrored. It links an
+    accepted place to the KOSync row that supplied it, which a later download
+    needs to convert that report (``convert_waiting_koreader_place``).
+    """
     s = session if session is not None else ub.session
     if getattr(bookmark, "id", None) is None:
         s.flush()
@@ -229,6 +235,21 @@ def advance_kobo_bookmark(
             if write_clock is not None else ub.KoboBookmark.last_modified
         ),
     }
+    if received_at is not None:
+        # A Kobo can report between that receipt and this write. It has not
+        # seen this place, and ``is_unmoved_report`` knows that only from a
+        # later stamp on the bookmark, so then the place keeps the write time.
+        journal, state = ub.DeviceReadingPosition, ub.KoboReadingState
+        reported_since = (
+            select(journal.id)
+            .join(ub.Device, ub.Device.id == journal.device_id)
+            .join(state, and_(state.user_id == ub.Device.user_id,
+                              state.book_id == journal.book_id))
+            .where(state.id == bookmark.kobo_reading_state_id,
+                   ub.Device.kind == "kobo",
+                   journal.server_modified_at >= received_at)
+            .exists())
+        values["server_modified_at"] = case((reported_since, now), else_=received_at)
     if content_source_supplied:
         values["content_source_progress_percent"] = content_source_progress_percent
     if location_supplied:
@@ -326,6 +347,7 @@ def stage_position(
     location_source=None,
     location_type=None,
     location_value=None,
+    location_document=None,
     cfi=None,
     client_modified_at=None,
     session=None,
@@ -357,6 +379,7 @@ def stage_position(
         "location_source": location_source,
         "location_type": location_type,
         "location_value": location_value,
+        "location_document": location_document,
         "progress_percent": progress_percent,
         "content_source_progress_percent": content_source_progress_percent,
         "cfi": cfi,
@@ -369,6 +392,7 @@ def stage_position(
         "location_source": statement.excluded.location_source,
         "location_type": statement.excluded.location_type,
         "location_value": statement.excluded.location_value,
+        "location_document": statement.excluded.location_document,
         "progress_percent": statement.excluded.progress_percent,
         "content_source_progress_percent": (
             statement.excluded.content_source_progress_percent

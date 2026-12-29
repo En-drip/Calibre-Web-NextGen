@@ -22,9 +22,9 @@ except ImportError:
     
 from bs4 import BeautifulSoup as BS
 from bs4.element import Tag
-from cps import logger
+from cps import logger, search_trace
 from cps.isoLanguages import get_lang3, get_language_name
-from cps.services.Metadata import MetaRecord, MetaSourceInfo, Metadata
+from cps.services.Metadata import MetaRecord, MetaSourceInfo, Metadata, ProviderRefused
 from cps.services.isbn import is_valid as isbn_is_valid
 
 log = logger.create()
@@ -41,9 +41,30 @@ class Kobo(Metadata):
     __name__ = "Kobo"
     __id__ = "kobo"
     FILLS_SERIES = True  # returns series and position (see metadata_helper)
+    SUPPORTS_ISBN_QUERY = True  # an "isbn:<isbn>" search redirects to the edition
+    USES_BOOK_LANGUAGE = True  # auto-fetch picks the store from the book's language
 
     DESCRIPTION = "Kobo Books"
     META_URL = "https://www.kobo.com/"
+
+    # Kobo serves each language from its own storefront path. Unknown
+    # languages fall back to the US English store.
+    STORES = {
+        "en": ("us", "en"),
+        "ja": ("jp", "ja"),
+        "fr": ("ca", "fr"),
+        "de": ("de", "de"),
+        "es": ("es", "es"),
+        "it": ("it", "it"),
+        "nl": ("nl", "nl"),
+        "pt": ("br", "pt"),
+    }
+    DEFAULT_STORE = ("us", "en")
+    LANGUAGE_ALIASES = {
+        "eng": "en", "jpn": "ja", "fra": "fr", "fre": "fr",
+        "deu": "de", "ger": "de", "spa": "es", "ita": "it",
+        "nld": "nl", "dut": "nl", "por": "pt",
+    }
 
     # Centralized selectors and patterns for maintainability
     SERIES_DT_TESTID = "series-product-type-and-number"
@@ -144,6 +165,10 @@ class Kobo(Metadata):
         if not self.active:
             return []
 
+        isbn = self.isbn_lookup(query)
+        if isbn:
+            query = self._validate_isbn(isbn) or isbn
+
         headers = self._headers_for_locale(locale)
         headers = self._apply_cookies(headers)
 
@@ -170,16 +195,25 @@ class Kobo(Metadata):
                 continue  # Try next URL instead of returning immediately
                 
         if not r or r.status_code >= 400:
-            log.warning("Kobo search failed: no usable response (last status %s)", r.status_code if r else None)
-            return []
+            # A Response is falsy from HTTP 400 up, so ask for None by name.
+            status = r.status_code if r is not None else None
+            log.warning("Kobo search failed: no usable response (last status %s)", status)
+            if status is None:
+                raise ProviderRefused("error", "Could not connect to Kobo. Try again shortly.")
+            kind = {429: "rate_limited", 403: "blocked", 503: "blocked"}.get(status, "error")
+            raise ProviderRefused(kind, f"Kobo refused the search (HTTP {status}). Try again later.")
 
         soup = BS(r.text, "lxml")
         next_data = self._get_next_data_json(soup)
         # Harvest search-level series hints for fallback (e.g., 'Book 6 -')
         search_series_map = self._extract_search_series_map(soup, next_data)
-        
 
-        links = self._extract_result_links(soup)
+        final_url = str(getattr(r, "url", "") or "")
+        if isbn and "/ebook/" in final_url:
+            # Kobo sends an ISBN search straight to the matching edition.
+            links = [final_url]
+        else:
+            links = self._extract_result_links(soup)
         links = links[: self.SEARCH_MAX]
 
         results: List[Tuple[MetaRecord, int]] = []
@@ -206,7 +240,7 @@ class Kobo(Metadata):
             return []
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
-            futs = {executor.submit(fetch_and_parse, link, i): i for i, link in enumerate(links)}
+            futs = {executor.submit(search_trace.carry(fetch_and_parse), link, i): i for i, link in enumerate(links)}
             try:
                 for fut in concurrent.futures.as_completed(futs, timeout=self.DETAIL_TIMEOUT):
                     item = fut.result()
@@ -218,10 +252,22 @@ class Kobo(Metadata):
         results.sort(key=lambda x: x[1])
         return [x[0] for x in results]
 
+    @classmethod
+    def _language_code(cls, locale: Any) -> str:
+        """Normalize a locale/language (str, Babel Locale, ISO-639-2) to ISO-639-1."""
+        if not locale:
+            return ""
+        code = getattr(locale, "language", None) or str(locale)
+        code = str(code).strip().lower().replace("_", "-").split("-", 1)[0]
+        return cls.LANGUAGE_ALIASES.get(code, code)
+
+    @classmethod
+    def _store_for_locale(cls, locale: Any) -> Tuple[str, str]:
+        """Return the Kobo storefront (country, language) for a locale/language."""
+        return cls.STORES.get(cls._language_code(locale), cls.DEFAULT_STORE)
+
     def _build_search_url(self, query: str, lang: str) -> str:
-        lang = str(lang or "en").lower()
-        country = "jp" if lang == "ja" else "us"
-        path_lang = "ja" if lang == "ja" else "en"
+        country, path_lang = self._store_for_locale(lang)
         return f"https://www.kobo.com/{country}/{path_lang}/search?query={self._query_param(query)}&fcmedia=Book"
 
     def _build_fallback_url(self, query: str) -> str:
@@ -236,11 +282,11 @@ class Kobo(Metadata):
 
     def _headers_for_locale(self, locale: str) -> Dict[str, str]:
         h = dict(self.headers)
-        loc = str(locale or "").lower()
-        if loc.startswith("ja"):
-            h["accept-language"] = "ja-JP,ja;q=0.9"
-        else:
+        country, path_lang = self._store_for_locale(locale)
+        if path_lang == "en":
             h["accept-language"] = "en-US,en;q=0.9"
+        else:
+            h["accept-language"] = f"{path_lang}-{country.upper()},{path_lang};q=0.9"
         return h
 
     def _get(self, url: str, headers: Optional[Dict[str, str]] = None, timeout: int = None, allow_redirects: bool = True) -> Any:
@@ -361,17 +407,37 @@ class Kobo(Metadata):
             pass
         return out
 
+    def _get_detail_page(self, url: str, locale: str) -> Any:
+        """The page to read an edition from.
+
+        The parsers know the English labels ("Book 3 -", "Release Date:"), and an
+        edition has the same slug in every store. So one found in another store is
+        read from the US one, and from its own when that doesn't sell it. Japanese
+        editions have always been read from the Japanese store.
+        """
+        slug = self._extract_kobo_id_from_url(url)
+        if slug and self._store_for_locale(locale)[1] not in ("en", "ja"):
+            try:
+                headers = self._apply_cookies(self._headers_for_locale("en"))
+                r = self._get(f"https://www.kobo.com/us/en/ebook/{slug}", headers=headers, timeout=10)
+                if r.status_code == 200 and self._extract_kobo_id_from_url(str(r.url)) == slug:
+                    return r
+            except Exception as ex:
+                log.debug("Kobo's US store has no page for %s: %s", slug, ex)
+        r = self._get(url, headers=self._apply_cookies(self._headers_for_locale(locale)), timeout=10)
+        r.raise_for_status()
+        return r
+
     def _fetch_detail(self, url: str, generic_cover: str, locale: str) -> Optional[MetaRecord]:
         # Data precedence: NEXT_DATA > hidden synopsis > DOM > meta/LD-JSON
-        headers = self._headers_for_locale(locale)
-        headers = self._apply_cookies(headers)
-        r = self._get(url, headers=headers, timeout=10)
-        r.raise_for_status()
+        r = self._get_detail_page(url, locale)
         soup = BS(r.text, "lxml")
         next_data = self._get_next_data_json(soup)
 
         # 1) Prefer data from Next.js __NEXT_DATA__ first
         data = self._parse_next_data_detail(soup, url, next_data)
+        if next_data is None:
+            data.update(self._parse_app_stream_detail(soup, self._extract_kobo_id_from_url(url)))
         # 2) Then augment with DOM fallbacks
         # Basic meta/OG fallbacks (image, short description, etc.)
         meta_data = self._parse_meta_fallbacks(soup)
@@ -462,7 +528,10 @@ class Kobo(Metadata):
         match.series = series
         match.series_index = series_index
         match.identifiers = identifiers
-        match.tags = []
+        # The page header lists every store category, so read only the book's own.
+        match.tags = self.category_tags(
+            chip.get_text(" ", strip=True)
+            for chip in soup.select("[data-testid='categories-item-details'] a"))
 
         # If there is no synopsis, treat as not-a-book and skip
         if not match.description:
@@ -1153,6 +1222,87 @@ class Kobo(Metadata):
             return json.loads(t)
         except Exception:
             return None
+
+    _STREAM_PUSH_RE = re.compile(r"^\s*self\.__next_f\.push\((\[.*\])\)\s*;?\s*$", re.S)
+    _STREAM_ROW_RE = re.compile(rb"\n*([0-9a-f]+):(?:T([0-9a-f]+),)?")
+
+    def _app_stream_rows(self, soup: BS) -> Dict[str, Any]:
+        """The rows of the page's app data, by ID.
+
+        Kobo's book pages no longer carry __NEXT_DATA__. They push the same data
+        as a text stream in pieces (React's server component format): a row is
+        "<id>:<json>" up to a newline, or "<id>:T<length>,<text>" with the length
+        in hexadecimal bytes.
+        """
+        pieces = []
+        for script in soup.find_all("script"):
+            push = self._STREAM_PUSH_RE.match(script.get_text() or "")
+            if not push:
+                continue
+            try:
+                args = json.loads(push.group(1))
+            except ValueError:
+                continue
+            if len(args) == 2 and args[0] == 1 and isinstance(args[1], str):
+                pieces.append(args[1])
+        stream = "".join(pieces).encode("utf-8", "surrogatepass")
+        rows: Dict[str, Any] = {}
+        at = 0
+        while at < len(stream):
+            row = self._STREAM_ROW_RE.match(stream, at)
+            newline = stream.find(b"\n", row.end() if row else at)
+            end = newline if newline >= 0 else len(stream)
+            if row and row.group(2):
+                end = row.end() + int(row.group(2), 16)
+                rows[row.group(1).decode()] = stream[row.end():end].decode("utf-8", "replace")
+                at = end
+                continue
+            if row:
+                try:
+                    rows[row.group(1).decode()] = json.loads(stream[row.end():end])
+                except ValueError:
+                    pass  # a module reference or similar, not data
+            at = end + 1
+        return rows
+
+    def _parse_app_stream_detail(self, soup: BS, slug: str) -> Dict[str, Any]:
+        """This book's record from the page's app data, or {} when there is none."""
+        rows = self._app_stream_rows(soup)
+        book = None
+        nodes = list(rows.values())
+        while nodes and book is None:
+            node = nodes.pop()
+            if isinstance(node, dict):
+                # Other books on the page (the series, recommendations) have other slugs.
+                if node.get("slug") == slug and "isbn" in node:
+                    book = node
+                nodes.extend(node.values())
+            elif isinstance(node, list):
+                nodes.extend(node)
+        if book is None:
+            return {}
+
+        def text(value: Any) -> str:
+            # A long text is its own row, and the record holds "$<row id>".
+            if isinstance(value, str) and value.startswith("$"):
+                value = rows.get(value[1:])
+            return value if isinstance(value, str) else ""
+
+        def part(key: str) -> Dict[str, Any]:
+            value = book.get(key)
+            return value if isinstance(value, dict) else {}
+
+        cover = text(part("image").get("imageUrl"))
+        found = {
+            "description": self._clean_description(BS(text(book.get("description")), "lxml").get_text().strip()),
+            "image": "https:" + cover if cover.startswith("//") else cover,
+            "publishedDate": self._normalize_date(text(book.get("publicationDate"))),
+            "language": text(book.get("languageCode")).lower(),
+            "series": text(part("series").get("name")).strip(),
+            "series_index": self._parse_series_index(part("series").get("number") or 0),
+            "isbn": self._validate_isbn(str(book.get("isbn") or "")),
+        }
+        return {key: value for key, value in found.items() if value}
 
     def _find_series_scope(self, soup: BS) -> Optional[Tag]:
         """Find a DOM scope near the main title to avoid picking series data from widgets."""

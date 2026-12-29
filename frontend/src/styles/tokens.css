@@ -9,7 +9,10 @@
 
 @layer reset, base, components, utilities;
 
-:root {
+/* data-palette gives one part of the page a palette of its own: the reader follows
+   its page colour, whatever the app wears. */
+:root,
+[data-palette="dark"] {
   /* Dark is the default palette (:root) and also the concrete [data-theme="dark"]
      target — App.tsx sets data-theme on <html> for every theme incl. dark, and
      'system' resolves to light/dark live. Only COLOR tokens are overridden per
@@ -32,6 +35,9 @@
   --accent-hover:  #e0902a;
   --accent-press:  #b86d12;
   --accent-soft:   rgba(204, 123, 25, 0.14);  /* tinted fills, focus halos */
+  /* Shelf picker rows: accent tints strong enough to see, still 4.5:1 for text. */
+  --shelf-row-hover: color-mix(in srgb, var(--accent) 32%, var(--surface-2));
+  --shelf-row-press: color-mix(in srgb, var(--accent) 52%, var(--surface-2));
   --accent-ring:   rgba(224, 144, 42, 0.55);  /* focus-visible ring */
   /* Amber TEXT on a tinted/dark surface (active nav, badges). --accent as text
      on --accent-soft is only 3.95:1; this brighter amber clears AA (≥4.5:1).
@@ -157,7 +163,8 @@
 }
 
 /* Light — warm paper, near-black warm text, darkened amber for AA on white. */
-:root[data-theme="light"] {
+:root[data-theme="light"],
+[data-palette="light"] {
   color-scheme: light;
   --bg:            #f4f1ea;
   --bg-glow:       #faf8f2;
@@ -207,7 +214,8 @@
 }
 
 /* Sepia — warm cream/parchment, dark-brown ink (the requested reading palette). */
-:root[data-theme="sepia"] {
+:root[data-theme="sepia"],
+[data-palette="sepia"] {
   color-scheme: light;
   --bg:            #ece0c8;
   --bg-glow:       #f3ead6;

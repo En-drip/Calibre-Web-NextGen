@@ -13,6 +13,7 @@ from . import api_v1, log
 from .. import config, constants, limiter, ub
 from ..cw_login import current_user
 from ..services.acquisition import admission, runtime
+from ..services.acquisition.availability import run_private_blocking as _run_private_blocking, worker_available
 from ..services.acquisition.catalog import CatalogService, CatalogError, connection_config
 from ..services.acquisition.contracts import DIRECT_FORMATS, MOBI_MEDIA_TYPE
 from ..services.acquisition.http import TransportError, origin
@@ -29,7 +30,14 @@ def _error(code, status):
         'conflict':'This request cannot be changed in its current state',
         'acquisition_unavailable':'Acquisition is not ready; ask an administrator to check its status',
         'needs_review':'Legacy acquisition permissions need administrator review',
-        'source_unavailable':'The catalog could not be read', 'rate_limit_exceeded':'Too many requests; try again later',
+        'source_unavailable':'The catalog could not be read',
+        'needs_auth':'The catalog refused the sign-in or asks for one',
+        'network_not_allowed':'This connection may not reach that network address',
+        'source_unreachable':'The catalog did not answer', 'transfer_timeout':'The catalog did not answer in time',
+        'not_a_catalog':'The address answered with something that is not an OPDS catalog',
+        'wrong_endpoint':'The address answered with something this connection type does not understand',
+        'client_test_failed':'The indexer works, but its download client did not pass its test',
+        'rate_limit_exceeded':'Too many requests; try again later',
         'private_network_not_allowed':'Only a home or local network range can be allowed. '
             'Loopback, link-local and cloud metadata addresses cannot.',
         'invalid_network_policy':'Check the network settings for this catalog',
@@ -42,6 +50,16 @@ def _error(code, status):
 # falling through to the generic CatalogError -> 502 "could not be read".
 CONFIG_ERRORS = frozenset({'private_network_not_allowed', 'invalid_network_policy',
     'private_origin_and_network_required', 'invalid_connection', 'invalid_authentication'})
+
+
+# What a failed connection test can tell the administrator to change.
+PROBE_ERRORS = frozenset({'needs_auth', 'network_not_allowed', 'source_unreachable', 'transfer_timeout', 'not_a_catalog',
+    'wrong_endpoint', 'client_test_failed', 'source_busy', 'book_category_unavailable', 'search_unavailable',
+    'client_category_unavailable', 'client_path_mapping_mismatch', 'client_path_mapping_unverified',
+    'completed_path_unreadable', 'unsupported_client_version'})
+# Something answered, but not the service this connection type talks to.
+WRONG_ANSWER = frozenset({'source_http_error', 'empty_response', 'redirect_loop', 'redirect_limit', 'file_too_large',
+    'invalid_client_response', 'invalid_indexer_response'})
 
 
 def _owner():
@@ -127,67 +145,6 @@ def _endpoint(*, admin=False, available=False, read=READ_RATE, write=WRITE_RATE)
 
 
 
-def _run_private_blocking(operation):
-    # gevent's threadpool reports uncaught worker exceptions to stderr before
-    # a waiting request can sanitize them. Keep errors as private return values
-    # inside the worker; route error handling remains on the request thread.
-    from ..services.parallel import run_blocking
-    def invoke():
-        try:
-            return True,operation()
-        except Exception as error:
-            return False,error
-    successful,value=run_blocking(invoke)
-    if not successful:
-        raise value from None
-    return value
-
-
-def worker_available():
-    """Runtime preconditions only: a catalog probe does not prove import success.
-
-    First slice requires the existing s6 ingest service. Unknown/non-s6 runtimes
-    are unavailable rather than accepting jobs into an unverified queue.
-    """
-    from ..schedule import acquisition_scheduler_available
-    from ..cwa_functions import get_ingest_dir
-    from ..web import _check_s6_service_status
-    reasons=[]
-    if not acquisition_scheduler_available(): reasons.append('scheduler_unavailable')
-    if admission.instance_state(ub.app_DB_path)['migration_status'] != 'ready': reasons.append('migration_unavailable')
-    if not admission.configured_media_types(ub.app_DB_path): reasons.append('formats_disabled')
-    try:
-        key=Path(ub.app_DB_path).parent/'acquisition.key'
-        key_present=key.is_file() and not key.is_symlink()
-    except (TypeError,OSError):
-        key_present=False
-    if not key_present:
-        reasons.append('key_unavailable')
-    else:
-        database=ub.app_DB_path
-        def repository_ready():
-            try:
-                with runtime.open_repository(database):
-                    return True
-            except Exception:
-                return False
-        if not _run_private_blocking(repository_ready): reasons.append('repository_unavailable')
-    try:
-        ingest=Path(get_ingest_dir())
-        if not ingest.is_dir() or not os.access(ingest,os.W_OK|os.X_OK): reasons.append('ingest_unwritable')
-    except (OSError,TypeError): reasons.append('ingest_unavailable')
-    try:
-        if not config.config_calibre_dir or not Path(config.config_calibre_dir).is_dir(): reasons.append('library_unavailable')
-    except (OSError,TypeError): reasons.append('library_unavailable')
-    try:
-        running=_run_private_blocking(_check_s6_service_status).get('cwa-ingest-service') == 'up'
-    except Exception:
-        running=False
-    if not running: reasons.append('ingest_service_unavailable')
-    return {'available':not reasons,'reasons':reasons}
-
-
-
 CONFIGURATORS = {'opds': connection_config, 'newznab': indexer_config, 'sabnzbd': client_config,
     **{kind: (lambda value, kind=kind: other_client_config(kind, value)) for kind in ('nzbget', 'qbittorrent', 'transmission')}}
 
@@ -265,6 +222,11 @@ def acquisition_admin_settings():
             raise
         from ..schedule import register_acquisition_task
         register_acquisition_task()
+        if body['enabled'] and not previous and not any(
+                row['access'] for row in admission.account_grants(ub.app_DB_path)):
+            # Whoever sets this up can use it straight away, without approving
+            # their own requests. The list of people on the page shows it.
+            admission.update_account_grants(ub.app_DB_path,_owner(),_owner(),True,True)
     return jsonify(dict(admission.instance_state(ub.app_DB_path),runtime=worker_available()))
 
 
@@ -364,20 +326,37 @@ def acquisition_admin_connection(connection_id):
 @_endpoint(admin=True)
 def acquisition_admin_probe(connection_id):
     database=ub.app_DB_path
+    adapter=None
     def probe():
+        nonlocal adapter
         with runtime.open_repository(database) as repo:
             row = _require_connection(repo,connection_id,include_disabled=True)
+            adapter = row.adapter
             value = repo.connection_config(connection_id,include_disabled=True).config
             if row.adapter in CLIENT_KINDS:
                 return CLIENTS[row.adapter](value).probe()
             if row.adapter == 'newznab':
                 result = IndexerService(repo).probe(value)
                 client = _require_connection(repo, value['client_id'], include_disabled=True)
-                CLIENTS[client.adapter](repo.connection_config(client.id, include_disabled=True).config).probe()
+                try:
+                    CLIENTS[client.adapter](repo.connection_config(client.id, include_disabled=True).config).probe()
+                except TransportError:
+                    # Its own test says why; here it would read as the indexer's fault.
+                    raise TransportError('client_test_failed') from None
                 result['client_verified'] = True
                 return result
             return CatalogService(repo).probe(value)
-    return jsonify(_run_private_blocking(probe))
+    try:
+        return jsonify(_run_private_blocking(probe))
+    except CatalogParseError:
+        return _error('not_a_catalog', 502)
+    except TransportError as error:
+        # Only the administrator who owns the connection gets the cause, and
+        # only as a code: no address, header or body from the other server.
+        code = error.code
+        if code in WRONG_ANSWER:
+            code = 'not_a_catalog' if adapter == 'opds' else 'wrong_endpoint'
+        return _error(code if code in PROBE_ERRORS else 'source_unavailable', 502)
 
 
 @api_v1.route('/acquisition',methods=['GET'])

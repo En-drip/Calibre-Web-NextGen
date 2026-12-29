@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import re
 from typing import Any, Iterable
 
+from flask_babel import gettext as _, lazy_gettext as N_
 from sqlalchemy import case, func
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm.attributes import InstrumentedAttribute
@@ -25,6 +26,16 @@ _MAGIC_SHELF_BUILTIN_SORTS = frozenset(BOOK_SORT_ORDERS).difference(
     ("hotasc", "hotdesc")
 )
 _MAX_COLUMN_ID = (1 << 63) - 1
+# The Library's own choices, as frontend/src/lib/bookSortOptions.ts words them.
+_SHELF_SORT_LABELS = (
+    ("new", N_("Newest")), ("old", N_("Oldest")),
+    ("abc", N_("Title A–Z")), ("zyx", N_("Title Z–A")),
+    ("authaz", N_("Author A–Z")), ("authza", N_("Author Z–A")),
+    ("seriesaz", N_("Series A–Z")), ("seriesza", N_("Series Z–A")),
+    ("pubnew", N_("Newest published")), ("pubold", N_("Oldest published")),
+    ("ratingdesc", N_("Your rating, highest first")),
+    ("ratingasc", N_("Your rating, lowest first")),
+)
 _COLUMNS_NOT_PROVIDED = object()
 
 
@@ -90,8 +101,7 @@ def configured_columns(columns: Iterable[Any], config) -> list[Any]:
 
 def _query_columns(query):
     """Execute a definition query without flushing unrelated pending writes."""
-    session = calibre_db.session
-    with session.no_autoflush:
+    with query.session.no_autoflush:
         return query.all()
 
 
@@ -109,7 +119,7 @@ def load_eligible_columns(config=None) -> list[Any] | None:
         return None
 
 
-def load_configured_columns(config, *, include_hidden=False) -> list[Any] | None:
+def load_configured_columns(config, *, include_hidden=False, session=None) -> list[Any] | None:
     """Load live configured definitions; hidden fields stay private by default.
 
     Preference writes may include hidden definitions to retain existing choices
@@ -119,7 +129,8 @@ def load_configured_columns(config, *, include_hidden=False) -> list[Any] | None
     if not configured:
         return []
     try:
-        query = calibre_db.session.query(db.CustomColumns).filter(
+        session = calibre_db.session if session is None else session
+        query = session.query(db.CustomColumns).filter(
             db.CustomColumns.id.in_(configured)
         ).order_by(db.CustomColumns.name, db.CustomColumns.id)
         columns = _query_columns(query)
@@ -172,19 +183,20 @@ def _default_sort(*, persistable=True) -> ResolvedMagicShelfSort:
 
 
 def resolve_magic_shelf_sort(
-        sort_key, config, columns=_COLUMNS_NOT_PROVIDED) -> ResolvedMagicShelfSort:
+        sort_key, config, columns=_COLUMNS_NOT_PROVIDED, viewer=None) -> ResolvedMagicShelfSort:
     """Map a request key to trusted SQLAlchemy ordering, or the safe default.
 
     Custom keys must name an admin-enabled ID, a currently live eligible
     definition, and the ORM model already built from that Calibre schema. The
     request string is never treated as a SQL identifier or SQL expression.
+    ``viewer`` is whose ratings count; OPDS knows its reader another way.
     """
     if not isinstance(sort_key, str):
         return _default_sort()
     if sort_key in ('ratingdesc', 'ratingasc'):
         from .cw_login import current_user
         from .sort_orders import viewer_id
-        uid = viewer_id(current_user)
+        uid = viewer_id(viewer or current_user)
         return (ResolvedMagicShelfSort(sort_key, tuple(book_sort_order(sort_key, user_id=uid)))
                 if uid is not None else _default_sort())
     if sort_key in _MAGIC_SHELF_BUILTIN_SORTS:
@@ -244,6 +256,27 @@ def resolve_magic_shelf_sort(
         order_by,
         (model, db.Books.id == book_column),
     )
+
+
+def shelf_sort_choices(config) -> list[dict[str, str]]:
+    """The orders a smart shelf can be given in the classic editor."""
+    return ([{"value": value, "label": _(label)} for value, label in _SHELF_SORT_LABELS]
+            + custom_sort_options(config))
+
+
+def clean_shelf_sort(value) -> str | None:
+    """A shelf's own order as it is stored, or None for "none chosen".
+
+    A custom field keeps its key even while its column is switched off or the
+    library can't be read: the shelf then opens in the default order and gets
+    its own back once the field is there again.
+    """
+    if not isinstance(value, str):
+        return None
+    if value in dict(_SHELF_SORT_LABELS):
+        return value
+    match = _CUSTOM_SORT_KEY.fullmatch(value)
+    return value if match and _parse_column_id(match.group(1)) is not None else None
 
 
 def sortable_columns(columns: Iterable[Any], config) -> list[Any]:

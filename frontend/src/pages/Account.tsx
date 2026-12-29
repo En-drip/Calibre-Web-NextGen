@@ -1,9 +1,9 @@
 import { useState, useEffect } from 'react';
-import { Mail, Globe, KeyRound, Check, CheckCheck, ChevronRight, Smartphone, Trash2, Copy, PenLine } from 'lucide-react';
+import { Mail, Globe, KeyRound, Check, CheckCheck, ChevronRight, Smartphone, Trash2, Copy, PenLine, Settings, Highlighter } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
 import { Link } from 'wouter';
 import {
-  useAccount, useMe, useUpdateProfile, useChangePassword,
+  useAccount, useMe, useConfirmNewEmail, useUpdateProfile, useChangePassword,
   useCreateAppPassword, useRevokeAppPassword,
   useKoboTwoWayAnnotations, useUpdateKoboTwoWayAnnotations, useSetKoboTwoWayBook,
   useUpdateLibraryMode,
@@ -18,12 +18,17 @@ import { PasswordInput } from '../components/PasswordInput';
 import { PasswordPolicyHint } from '../components/PasswordPolicyHint';
 import { passwordRequirementsText } from '../lib/passwordPolicy';
 import { ApiError } from '../lib/api';
-import { apiGet } from '../lib/api';
+import { apiGet, apiUrl } from '../lib/api';
 import { UI_BODY_FONTS, UI_DISPLAY_FONTS } from '../lib/fonts';
 import { THEMES, resolveTheme } from '../lib/themes';
+import { HardcoverKeyCard } from '../components/HardcoverKeyCard';
 import { useT } from '../lib/i18n';
 import { authorityLabel, authorityTone, opaqueLabel } from '../lib/koboTwoWay';
 import { shelfMarkAudience } from '../lib/ereaderWording';
+import { SPA_ROUTES } from '../lib/routes';
+import { NewBooksChoice } from '../components/NewBooksChoice';
+import { PageLayout } from '../components/PageLayout';
+import { PAGE_ICONS } from '../lib/pageIcons';
 import styles from './Account.module.css';
 import { useAnnouncer } from '../lib/a11y/announcer';
 
@@ -49,6 +54,7 @@ export function Account() {
   const me = useMe().data;
   const avatar = me?.avatar;
   const updateProfile = useUpdateProfile();
+  const confirmNewEmail = useConfirmNewEmail();
   const changePassword = useChangePassword();
   const createAppPw = useCreateAppPassword();
   const revokeAppPw = useRevokeAppPassword();
@@ -71,6 +77,8 @@ export function Account() {
 
   // Profile form
   const [email, setEmail] = useState('');
+  const [emailCode, setEmailCode] = useState('');
+  const [emailCodeMsg, setEmailCodeMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [kindleMail, setKindleMail] = useState('');
   const [kindleSubject, setKindleSubject] = useState('');
   const [mailBody, setMailBody] = useState('');
@@ -111,12 +119,24 @@ export function Account() {
     setUiFontDisplay(account.ui_font_display || '');
   }, [account]);
 
-  if (isLoading) return <SpinnerCentered size={40} />;
+  // The browser's own jump to #password comes before the form is there.
+  const loaded = !!account;
+  useEffect(() => {
+    if (!loaded || window.location.hash !== '#password') return undefined;
+    const frame = requestAnimationFrame(() => {
+      document.getElementById('password')?.scrollIntoView();
+      document.getElementById('acc-cur')?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [loaded]);
+
+  const layout = { width: 'text', title: t('Account'), icon: PAGE_ICONS.account } as const;
+  if (isLoading) return <PageLayout {...layout}><SpinnerCentered size={40} /></PageLayout>;
   if (error || !account) {
     return (
-      <main className={styles.container}>
+      <PageLayout {...layout}>
         <EmptyState message={error instanceof Error ? error.message : t('Could not load your account.')} />
-      </main>
+      </PageLayout>
     );
   }
 
@@ -132,11 +152,34 @@ export function Account() {
         ui_font_body: uiFontBody, ui_font_display: uiFontDisplay,
       },
       {
-        onSuccess: () => setProfileMsg({ ok: true, text: t('Profile saved.') }),
+        onSuccess: (saved) => {
+          setEmailCode('');
+          setEmailCodeMsg(null);
+          // A new address waits for its code: go to the field that explains it.
+          if (saved.email_to_confirm && email !== saved.email) {
+            requestAnimationFrame(() => document.getElementById('acc-email-code')?.focus());
+          } else {
+            setProfileMsg({ ok: true, text: t('Profile saved.') });
+          }
+        },
         onError: (err) =>
           setProfileMsg({ ok: false, text: err instanceof ApiError ? err.message : t('Could not save.') }),
       },
     );
+  };
+
+  const onConfirmEmail = () => {
+    if (!emailCode.trim() || confirmNewEmail.isPending) return;
+    setEmailCodeMsg(null);
+    confirmNewEmail.mutate(emailCode, {
+      onSuccess: () => {
+        setEmailCode('');
+        setProfileMsg(null);
+        setEmailCodeMsg({ ok: true, text: t('Your new email address is confirmed.') });
+      },
+      onError: (err) =>
+        setEmailCodeMsg({ ok: false, text: err instanceof ApiError ? err.message : t('Could not save.') }),
+    });
   };
 
   const onThemeChange = (slug: string) => {
@@ -195,6 +238,7 @@ export function Account() {
   };
 
   const activeRoles = Object.entries(account.role).filter(([, v]) => v);
+  const hasPassword = account.has_password !== false;
   const selectedTheme = THEMES.find((o) => o.slug === theme);
   const showOriginalFilename = me?.preferences?.show_original_filename !== false;
 
@@ -204,7 +248,7 @@ export function Account() {
   const onTwoWaySave = (patch: { enabled?: boolean; scope?: 'all' | 'selected' }) => {
     setTwoWayMsg(null);
     updateTwoWay.mutate(patch, {
-      onSuccess: () => setTwoWayMsg({ ok: true, text: t('Two-way sync preference saved.') }),
+      onSuccess: () => setTwoWayMsg({ ok: true, text: t('Highlight restore setting saved.') }),
       onError: (err) =>
         setTwoWayMsg({ ok: false, text: err instanceof ApiError ? err.message : t('Could not save.') }),
     });
@@ -218,6 +262,15 @@ export function Account() {
     });
   };
 
+  const chooseAutoAdd = (enabled: boolean) => {
+    setLibraryModeError('');
+    updateLibraryMode.mutate({ auto_add_new_books: enabled }, {
+      onSuccess: () => announce(enabled
+        ? t('New books will be added to your library.') : t('New books are no longer added to your library.')),
+      onError: (err) => setLibraryModeError(err instanceof ApiError ? err.message : t('Could not save.')),
+    });
+  };
+
   const chooseLibraryMode = (mode: 'monolibrary' | 'personal_library') => {
     if (mode === account.library_mode || updateLibraryMode.isPending) return;
     const confirmText = mode === 'monolibrary'
@@ -227,7 +280,7 @@ export function Account() {
         : t('Start My Library? It begins as everything you can see now, so nothing changes until you remove books yourself. Your e-reader keeps the same books at its next update.');
     if (!window.confirm(confirmText)) return;
     setLibraryModeError('');
-    updateLibraryMode.mutate(mode, {
+    updateLibraryMode.mutate({ mode }, {
       onSuccess: () => announce(t(mode === 'monolibrary'
         ? 'You now see the global library.' : 'Your library now shows your selection.')),
       onError: (err) => setLibraryModeError(err instanceof ApiError ? err.message : t('Could not save.')),
@@ -235,8 +288,175 @@ export function Account() {
   };
 
   return (
-    <main className={styles.container}>
-      <h1 className={styles.title}>{t('Account')}</h1>
+    <PageLayout {...layout}>
+      {/* Identity */}
+      <section className={styles.card}>
+        <div className={styles.identity}>
+          <Avatar src={avatar} size={48} className={styles.avatar} />
+          <div>
+            <p className={styles.name}>{account.name}</p>
+            <div className={styles.roles}>
+              {activeRoles.map(([key]) => (
+                <span key={key} className={styles.roleBadge}>{t(ROLE_LABELS[key] ?? key)}</span>
+              ))}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Profile */}
+      <form className={styles.card} onSubmit={onSaveProfile}>
+        <h2 className={styles.cardTitle}><Mail size={16} aria-hidden="true" focusable={false} /> {t('Profile')}</h2>
+
+        <div className={styles.field}>
+          <label className={styles.label} htmlFor="acc-email">{t('Email')}</label>
+          <input id="acc-email" type="email" className={styles.input}
+            value={email} onChange={(e) => setEmail(e.target.value)} />
+          {account.email_to_confirm && (
+            <>
+              <p id="acc-email-code-hint" className={styles.emailCodeHint}>
+                {t('We sent a code to {email}. Enter it here to change your email address.', { email: account.email_to_confirm })}
+              </p>
+              {/* Inside the profile form, so Enter must not save the profile. */}
+              <div className={styles.emailCodeRow}>
+                <input id="acc-email-code" type="text" inputMode="numeric" autoComplete="one-time-code"
+                  className={styles.input} maxLength={20} value={emailCode}
+                  aria-label={t('Confirmation code')} aria-describedby="acc-email-code-hint"
+                  placeholder={t('Confirmation code')}
+                  onChange={(e) => setEmailCode(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); onConfirmEmail(); } }} />
+                <Button type="button" onClick={onConfirmEmail}
+                  disabled={confirmNewEmail.isPending || !emailCode.trim()}>{t('Confirm address')}</Button>
+              </div>
+            </>
+          )}
+          <span className={emailCodeMsg ? (emailCodeMsg.ok ? styles.msgOk : styles.msgErr) : undefined} role="status">
+            {emailCodeMsg?.text}
+          </span>
+        </div>
+
+        <div className={styles.row}>
+          <div className={styles.field}>
+            <label className={styles.label} htmlFor="acc-kindle">{t('Send-to-eReader email')}</label>
+            <input id="acc-kindle" type="text" className={styles.input}
+              value={kindleMail} onChange={(e) => setKindleMail(e.target.value)}
+              placeholder="kindle@kindle.com" />
+          </div>
+          <div className={styles.field}>
+            <label className={styles.label} htmlFor="acc-ksubj">{t('eReader email subject')}</label>
+            <input id="acc-ksubj" type="text" className={styles.input}
+              value={kindleSubject} onChange={(e) => setKindleSubject(e.target.value)}
+              placeholder="(default)" />
+          </div>
+        </div>
+
+        {account.mail_body_text !== null && (
+          <div className={styles.field}>
+            <label className={styles.label} htmlFor="acc-mail-body">{t('Email Message Body')}</label>
+            <textarea
+              id="acc-mail-body"
+              className={styles.input}
+              rows={4}
+              maxLength={1000}
+              value={mailBody}
+              onChange={(e) => setMailBody(e.target.value)}
+              placeholder={t('This Email has been sent via Calibre-Web NextGen.')}
+            />
+          </div>
+        )}
+
+        <div className={styles.field}>
+          <label className={styles.toggle}>
+            <input type="checkbox" aria-describedby="acc-kobo-sync-help" checked={koboSync} onChange={(e) => setKoboSync(e.target.checked)} />
+            {shelfMarkAudience(me?.features) === 'ereader'
+              ? t('Sync only selected shelves to e-readers (Kobo and KOReader)')
+              : t('Sync only selected shelves to Kobo')}
+          </label>
+          <p id="acc-kobo-sync-help" className={styles.hint}>
+            {t('New accounts sync only selected shelves. If no books arrive, add books to a shelf and enable its e-reader sync mark. Uncheck this to sync your whole library.')}
+          </p>
+          <label className={styles.toggle}>
+            <input type="checkbox" checked={opdsSync} onChange={(e) => setOpdsSync(e.target.checked)} />
+            {t('Expose only selected shelves over OPDS')}
+          </label>
+        </div>
+
+        <div className={styles.row}>
+          <div className={styles.field}>
+            <label className={styles.label} htmlFor="acc-locale"><Globe size={13} aria-hidden="true" focusable={false} /> {t('Interface language')}</label>
+            <select id="acc-locale" className={styles.input}
+              value={locale} onChange={(e) => setLocale(e.target.value)}>
+              {account.locales.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
+            </select>
+          </div>
+          <div className={styles.field}>
+            <label className={styles.label} htmlFor="acc-lang">{t('Show books in language')}</label>
+            <select id="acc-lang" className={styles.input}
+              value={defaultLanguage} onChange={(e) => setDefaultLanguage(e.target.value)}>
+              {account.languages.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
+            </select>
+          </div>
+        </div>
+
+        <div className={styles.field}>
+          <label className={styles.label} htmlFor="acc-theme">{t('Theme')}</label>
+          <select id="acc-theme" className={styles.input}
+            disabled={updateProfile.isPending}
+            value={theme} onChange={(e) => onThemeChange(e.target.value)}>
+            {THEMES.map((o) => <option key={o.slug} value={o.slug}>{t(o.label)}</option>)}
+          </select>
+          {selectedTheme?.hint && (
+            <p className={styles.hint}>{t(selectedTheme.hint)}</p>
+          )}
+          <span
+            id="acc-theme-msg"
+            className={themeMsg ? (themeMsg.ok ? styles.msgOk : styles.msgErr) : undefined}
+            role="status"
+          >
+            {themeMsg?.text}
+          </span>
+        </div>
+
+        {/* #701 — per-user UI fonts. Each option previews in its own family
+            (honoured by Firefox/Safari; Chrome shows the label plainly). */}
+        <div className={styles.row}>
+          <div className={styles.field}>
+            <label className={styles.label} htmlFor="acc-font-body">{t('UI body font')}</label>
+            <select id="acc-font-body" className={styles.input}
+              style={{ fontFamily: uiFontBody ? UI_BODY_FONTS.find((f) => f.key === uiFontBody)?.stack : undefined }}
+              value={uiFontBody} onChange={(e) => setUiFontBody(e.target.value)}>
+              {UI_BODY_FONTS.map((f) => (
+                <option key={f.key || 'default'} value={f.key}
+                  style={{ fontFamily: f.stack || undefined }}>{t(f.label)}</option>
+              ))}
+            </select>
+          </div>
+          <div className={styles.field}>
+            <label className={styles.label} htmlFor="acc-font-display">{t('UI display font')}</label>
+            <select id="acc-font-display" className={styles.input}
+              style={{ fontFamily: uiFontDisplay ? UI_DISPLAY_FONTS.find((f) => f.key === uiFontDisplay)?.stack : undefined }}
+              value={uiFontDisplay} onChange={(e) => setUiFontDisplay(e.target.value)}>
+              {UI_DISPLAY_FONTS.map((f) => (
+                <option key={f.key || 'default'} value={f.key}
+                  style={{ fontFamily: f.stack || undefined }}>{t(f.label)}</option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        <div className={styles.actions}>
+          <Button type="submit" disabled={updateProfile.isPending}>
+            <Check size={16} aria-hidden="true" focusable={false} /> {t('Save profile')}
+          </Button>
+          {/* Persistent live region so the save result is announced (SC 4.1.3). */}
+          <span
+            className={profileMsg ? (profileMsg.ok ? styles.msgOk : styles.msgErr) : undefined}
+            role="status"
+          >
+            {profileMsg?.text}
+          </span>
+        </div>
+      </form>
 
       <section className={styles.card} aria-labelledby="account-ereaders-title">
         <h2 id="account-ereaders-title" className={styles.cardTitle}><Smartphone size={16} aria-hidden="true" focusable={false} /> {t('Devices and browsers')}</h2>
@@ -305,6 +525,11 @@ export function Account() {
                 <span className={styles.scopeText}><strong>{t('My Library')}</strong>
                   <small>{t('Only the books you choose. Add them from the global library; remove them any time.')}</small></span>
               </label>
+              {account.library_mode === 'personal_library' && (
+                <NewBooksChoice autoAdd={account.auto_add_new_books} rule={account.library_rule}
+                  rulePage={SPA_ROUTES.libraryRule} disabled={updateLibraryMode.isPending} onChoose={chooseAutoAdd}
+                  everyBookHint={t('Each book added to the server from now on joins your library too. Books you remove stay removed.')} />
+              )}
             </>
           ) : <p className={styles.muted}>{t('Your library contents are managed by an administrator.')}</p>}
         </fieldset>
@@ -331,7 +556,14 @@ export function Account() {
               disabled={updateNamedPreferences.isPending}
               onChange={event => updateNamedPreferences.mutate({ show_library_rating: event.currentTarget.checked })} />
             <span className={styles.scopeText}><strong>{t('Show library rating')}</strong>
-              <small>{t('Show the labelled Calibre score alongside your own rating.')}</small></span>
+              <small>{t('Show the score stored in Calibre.')}</small></span>
+          </label>
+          <label className={styles.scopeOption}>
+            <input type="checkbox" checked={me?.preferences?.show_personal_rating_and_review !== false}
+              disabled={updateNamedPreferences.isPending}
+              onChange={event => updateNamedPreferences.mutate({ show_personal_rating_and_review: event.currentTarget.checked })} />
+            <span className={styles.scopeText}><strong>{t('Show my rating and review on book pages')}</strong>
+              <small>{t('Hiding these sections keeps your saved ratings, reviews and sharing settings intact.')}</small></span>
           </label>
           <label className={styles.scopeOption}>
             <input type="checkbox" checked={me?.preferences?.share_book_ratings === true}
@@ -349,7 +581,7 @@ export function Account() {
       {twoWay.data && (
         <section className={styles.card} aria-labelledby="kobo-two-way-title">
           <h2 id="kobo-two-way-title" className={styles.cardTitle}>
-            <PenLine size={16} aria-hidden="true" focusable={false} /> {t('Kobo two-way annotation sync')}
+            <PenLine size={16} aria-hidden="true" focusable={false} /> {t('Kobo highlight restore')}
             <span className={styles.betaPill}>{t('Beta')}</span>
           </h2>
 
@@ -366,14 +598,14 @@ export function Account() {
                   disabled={updateTwoWay.isPending}
                   onChange={(e) => onTwoWaySave({ enabled: e.target.checked })}
                 />
-                {t('Opt in to Kobo two-way annotation sync')}
+                {t('Give each Kobo its own highlights back')}
               </label>
               <p className={styles.hint}>
-                {t('Off by default. While in beta, opting in only records your preference and recovery evidence — it does not change what your Kobo receives yet.')}
+                {t('Off by default. When this is on, a Kobo that loses a book’s highlights, for example because you downloaded the book again, gets them back. Each Kobo only gets the highlights made on it. You see the highlights from all your devices together on the book’s highlights page and in the web reader.')}
               </p>
               {!twoWay.data.instance_enabled && (
                 <p className={styles.hint}>
-                  {t('The server-wide option is also off, so nothing can sync yet. An administrator can enable it in the classic server settings.')}
+                  {t('This is still off for the whole server. An administrator can allow it in the classic server settings.')}
                 </p>
               )}
               {twoWay.data.emergency_disabled && (
@@ -472,164 +704,22 @@ export function Account() {
         </section>
       )}
 
-      {/* Identity */}
-      <section className={styles.card}>
-        <div className={styles.identity}>
-          <Avatar src={avatar} size={48} className={styles.avatar} />
-          <div>
-            <p className={styles.name}>{account.name}</p>
-            <div className={styles.roles}>
-              {activeRoles.map(([key]) => (
-                <span key={key} className={styles.roleBadge}>{t(ROLE_LABELS[key] ?? key)}</span>
-              ))}
-            </div>
-          </div>
-        </div>
-
-        {account.mail_body_text !== null && (
-          <div className={styles.field}>
-            <label className={styles.label} htmlFor="acc-mail-body">{t('Email Message Body')}</label>
-            <textarea
-              id="acc-mail-body"
-              className={styles.input}
-              rows={4}
-              maxLength={1000}
-              value={mailBody}
-              onChange={(e) => setMailBody(e.target.value)}
-              placeholder={t('This Email has been sent via Calibre-Web NextGen.')}
-            />
-          </div>
-        )}
-      </section>
-
-      {/* Profile */}
-      <form className={styles.card} onSubmit={onSaveProfile}>
-        <h2 className={styles.cardTitle}><Mail size={16} aria-hidden="true" focusable={false} /> {t('Profile')}</h2>
-
-        <div className={styles.field}>
-          <label className={styles.label} htmlFor="acc-email">{t('Email')}</label>
-          <input id="acc-email" type="email" className={styles.input}
-            value={email} onChange={(e) => setEmail(e.target.value)} />
-        </div>
-
-        <div className={styles.row}>
-          <div className={styles.field}>
-            <label className={styles.label} htmlFor="acc-kindle">{t('Send-to-eReader email')}</label>
-            <input id="acc-kindle" type="text" className={styles.input}
-              value={kindleMail} onChange={(e) => setKindleMail(e.target.value)}
-              placeholder="kindle@kindle.com" />
-          </div>
-          <div className={styles.field}>
-            <label className={styles.label} htmlFor="acc-ksubj">{t('eReader email subject')}</label>
-            <input id="acc-ksubj" type="text" className={styles.input}
-              value={kindleSubject} onChange={(e) => setKindleSubject(e.target.value)}
-              placeholder="(default)" />
-          </div>
-        </div>
-
-        <div className={styles.field}>
-          <label className={styles.toggle}>
-            <input type="checkbox" aria-describedby="acc-kobo-sync-help" checked={koboSync} onChange={(e) => setKoboSync(e.target.checked)} />
-            {shelfMarkAudience(me?.features) === 'ereader'
-              ? t('Sync only selected shelves to e-readers (Kobo and KOReader)')
-              : t('Sync only selected shelves to Kobo')}
-          </label>
-          <p id="acc-kobo-sync-help" className={styles.hint}>
-            {t('New accounts sync only selected shelves. If no books arrive, add books to a shelf and enable its e-reader sync mark. Uncheck this to sync your whole library.')}
-          </p>
-          <label className={styles.toggle}>
-            <input type="checkbox" checked={opdsSync} onChange={(e) => setOpdsSync(e.target.checked)} />
-            {t('Expose only selected shelves over OPDS')}
-          </label>
-        </div>
-
-        <div className={styles.row}>
-          <div className={styles.field}>
-            <label className={styles.label} htmlFor="acc-locale"><Globe size={13} aria-hidden="true" focusable={false} /> {t('Interface language')}</label>
-            <select id="acc-locale" className={styles.input}
-              value={locale} onChange={(e) => setLocale(e.target.value)}>
-              {account.locales.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
-            </select>
-          </div>
-          <div className={styles.field}>
-            <label className={styles.label} htmlFor="acc-lang">{t('Show books in language')}</label>
-            <select id="acc-lang" className={styles.input}
-              value={defaultLanguage} onChange={(e) => setDefaultLanguage(e.target.value)}>
-              {account.languages.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
-            </select>
-          </div>
-        </div>
-
-        <div className={styles.field}>
-          <label className={styles.label} htmlFor="acc-theme">{t('Theme')}</label>
-          <select id="acc-theme" className={styles.input}
-            disabled={updateProfile.isPending}
-            value={theme} onChange={(e) => onThemeChange(e.target.value)}>
-            {THEMES.map((o) => <option key={o.slug} value={o.slug}>{t(o.label)}</option>)}
-          </select>
-          {selectedTheme?.hint && (
-            <p className={styles.hint}>{t(selectedTheme.hint)}</p>
-          )}
-          <span
-            id="acc-theme-msg"
-            className={themeMsg ? (themeMsg.ok ? styles.msgOk : styles.msgErr) : undefined}
-            role="status"
-          >
-            {themeMsg?.text}
-          </span>
-        </div>
-
-        {/* #701 — per-user UI fonts. Each option previews in its own family
-            (honoured by Firefox/Safari; Chrome shows the label plainly). */}
-        <div className={styles.row}>
-          <div className={styles.field}>
-            <label className={styles.label} htmlFor="acc-font-body">{t('UI body font')}</label>
-            <select id="acc-font-body" className={styles.input}
-              style={{ fontFamily: uiFontBody ? UI_BODY_FONTS.find((f) => f.key === uiFontBody)?.stack : undefined }}
-              value={uiFontBody} onChange={(e) => setUiFontBody(e.target.value)}>
-              {UI_BODY_FONTS.map((f) => (
-                <option key={f.key || 'default'} value={f.key}
-                  style={{ fontFamily: f.stack || undefined }}>{t(f.label)}</option>
-              ))}
-            </select>
-          </div>
-          <div className={styles.field}>
-            <label className={styles.label} htmlFor="acc-font-display">{t('UI display font')}</label>
-            <select id="acc-font-display" className={styles.input}
-              style={{ fontFamily: uiFontDisplay ? UI_DISPLAY_FONTS.find((f) => f.key === uiFontDisplay)?.stack : undefined }}
-              value={uiFontDisplay} onChange={(e) => setUiFontDisplay(e.target.value)}>
-              {UI_DISPLAY_FONTS.map((f) => (
-                <option key={f.key || 'default'} value={f.key}
-                  style={{ fontFamily: f.stack || undefined }}>{t(f.label)}</option>
-              ))}
-            </select>
-          </div>
-        </div>
-
-        <div className={styles.actions}>
-          <Button type="submit" disabled={updateProfile.isPending}>
-            <Check size={16} aria-hidden="true" focusable={false} /> {t('Save profile')}
-          </Button>
-          {/* Persistent live region so the save result is announced (SC 4.1.3). */}
-          <span
-            className={profileMsg ? (profileMsg.ok ? styles.msgOk : styles.msgErr) : undefined}
-            role="status"
-          >
-            {profileMsg?.text}
-          </span>
-        </div>
-      </form>
-
       {/* Password */}
       {account.can_change_password && (
-        <form className={styles.card} onSubmit={onChangePassword}>
+        <form id="password" className={styles.card} onSubmit={onChangePassword}>
           <h2 className={styles.cardTitle}><KeyRound size={16} aria-hidden="true" focusable={false} /> {t('Change password')}</h2>
 
-          <div className={styles.field}>
-            <label className={styles.label} htmlFor="acc-cur">{t('Current password')}</label>
-            <PasswordInput id="acc-cur" autoComplete="current-password" className={styles.input}
-              value={currentPw} onChange={(e) => setCurrentPw(e.target.value)} />
-          </div>
+          {/* An account created by reverse-proxy login has no password to
+            * confirm yet (#2572); it sets its first one here. */}
+          {hasPassword ? (
+            <div className={styles.field}>
+              <label className={styles.label} htmlFor="acc-cur">{t('Current password')}</label>
+              <PasswordInput id="acc-cur" autoComplete="current-password" className={styles.input}
+                value={currentPw} onChange={(e) => setCurrentPw(e.target.value)} />
+            </div>
+          ) : (
+            <p className={styles.hint}>{t('Your account has no password yet. Set one to sign in from e-reader apps and OPDS clients.')}</p>
+          )}
           <div className={styles.row}>
             <div className={styles.field}>
               <label className={styles.label} htmlFor="acc-new">{t('New password')}</label>
@@ -653,7 +743,7 @@ export function Account() {
 
           <div className={styles.actions}>
             <Button type="submit" variant="ghost"
-              disabled={changePassword.isPending || !currentPw || !newPw}>
+              disabled={changePassword.isPending || (hasPassword && !currentPw) || !newPw}>
               <KeyRound size={15} aria-hidden="true" focusable={false} /> {t('Update password')}
             </Button>
             <span
@@ -666,6 +756,27 @@ export function Account() {
           </div>
         </form>
       )}
+
+      {account.hardcover && <HardcoverKeyCard state={account.hardcover} />}
+
+      <section className={styles.card} aria-labelledby="highlights-export-title">
+        <h2 id="highlights-export-title" className={styles.cardTitle}>
+          <Highlighter size={16} aria-hidden="true" focusable={false} /> {t('Highlights and notes')}
+        </h2>
+        <p className={styles.hint}>{t('Bring in what you marked on a Kindle or a Kobo.')}</p>
+        <div className={styles.deviceActions}>
+          <Link href={SPA_ROUTES.importHighlights} className={styles.pairLink}>{t('Import highlights and notes')}</Link>
+        </div>
+        <p className={styles.hint}>
+          {t('Download your highlights and notes from all your books in one file.')}
+        </p>
+        <div className={styles.deviceActions}>
+          <a href={apiUrl('/api/v1/annotations?format=markdown&download=1')} download className={styles.pairLink}>{t('Download Markdown')}</a>
+          <a href={apiUrl('/api/v1/annotations?download=1')} download className={styles.pairLink}>{t('Download JSON')}</a>
+          <a href="https://github.com/new-usemame/Calibre-Web-NextGen/blob/main/docs/highlights-export.md"
+            target="_blank" rel="noreferrer" className={styles.pairLink}>{t('Fetch them from a script')}</a>
+        </div>
+      </section>
 
       {/* App passwords (for OPDS readers / KOReader sync over HTTP Basic) */}
       <section className={styles.card}>
@@ -730,6 +841,18 @@ export function Account() {
           {appPwMsg?.text}
         </span>
       </section>
-    </main>
+
+      <section className={styles.card} aria-labelledby="more-settings-title">
+        <h2 id="more-settings-title" className={styles.cardTitle}>
+          <Settings size={16} aria-hidden="true" focusable={false} /> {t('More settings')}
+        </h2>
+        <p className={styles.hint}>
+          {t('Some of your settings are still on the classic profile page, such as sending new books to your e-reader automatically, linked sign-ins and the order of the OPDS menu.')}
+        </p>
+        <div className={styles.deviceActions}>
+          <a href={apiUrl('/me')} className={styles.pairLink}>{t('Open the classic profile page')}</a>
+        </div>
+      </section>
+    </PageLayout>
   );
 }

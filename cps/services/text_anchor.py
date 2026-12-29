@@ -303,6 +303,12 @@ def place_quote(epub_path, quote: dict, percentage: Optional[float] = None):
     return (*found, at / len(book.text) * 100.0) if found else None
 
 
+def contains(epub_path, text: str) -> bool:
+    """Whether the book has this passage, once or more often."""
+    book, wanted = _book(epub_path), fold(text)
+    return bool(book and wanted and wanted in book.text)
+
+
 def place_in_text_range(epub_path, text_range, text: str):
     """``(start, end, passage)`` of ``text`` starting inside ``text_range``, or None.
 
@@ -342,6 +348,17 @@ def place_near_solid_index(epub_path, member: str, index: int, text: str,
     return place_in_text_range(
         epub_path, (base + max(index - slack, 0),
                     base + min(index + slack + 1, size)), text)
+
+
+def place_once_in_member(epub_path, member: str, text: str):
+    """``(start, end, passage)`` of ``text`` in one spine item, or None when
+    its words are not there exactly once."""
+    book = _book(epub_path)
+    if book is None or member not in book.members:
+        return None
+    m = book.members.index(member)
+    return place_in_text_range(
+        epub_path, (book.starts[m], book.starts[m] + len(book.solids[m])), text)
 
 
 def _range(epub_path, book: _Folded, at: int, exact: str):

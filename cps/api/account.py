@@ -3,11 +3,13 @@
 """Self-service account endpoints for /api/v1 (the logged-in user's own profile).
 
 Reuses the same validators the legacy /me form uses (valid_password applies the
-configured password policy; valid_email/check_email validate + dedupe), so the
+configured password policy; valid_email/change_own_email validate + dedupe), so the
 rules can't drift. Unlike the legacy form, the password change requires the
 current password (defence against a hijacked session silently changing it) —
 flag for /security-review before this branch merges.
 """
+import re
+
 from flask import jsonify, request
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -16,9 +18,10 @@ from .. import config, constants, logger, ub, user_library
 from ..cw_login import current_user
 from ..cw_babel import sanitize_locale_for_write, effective_locale
 from .options import locale_options, book_language_options
-from ..helper import valid_password, valid_email, check_email
+from ..helper import valid_password, valid_email
+from ..email_change import address_to_confirm, apply_code, change_own_email, send_code
 from ..kobo_sync_status import needs_shelf_reconciliation, reconcile_shelves_safely
-from ..services import app_passwords
+from ..services import app_passwords, hardcover, parallel, sign_ins
 from ..ui_themes import ALLOWED_THEME_SLUGS, theme_slug, theme_code
 from ..ui_font_preferences import ALLOWED_UI_FONT_BODY, ALLOWED_UI_FONT_DISPLAY
 from ..user_preferences import (NAMED_BOOLEAN_PREFERENCE_PATHS,
@@ -83,6 +86,7 @@ def _serialize_account():
     payload = {
         "name": current_user.name,
         "email": current_user.email or "",
+        "email_to_confirm": address_to_confirm(current_user),
         "kindle_mail": current_user.kindle_mail or "",
         "kindle_mail_subject": current_user.kindle_mail_subject or "",
         # Classic parity: the message body is a global mail setting, so expose
@@ -115,10 +119,19 @@ def _serialize_account():
         # Same settings valid_password() enforces, so the SPA can show the rules
         # up front instead of only after a rejected save (#2632).
         "password_policy": _password_policy(),
+        # Accounts auto-created by reverse-proxy header login have no password
+        # yet (#2572); the form then asks only for the new one.
+        "has_password": bool(current_user.password),
         # Picker options for the settings form.
         "locales": locales,
         "languages": lang_options,
         "app_passwords": _app_passwords(),
+        # The key itself never leaves the server; the form only needs to know
+        # that one is saved. None when this install has no Hardcover support.
+        "hardcover": {
+            "key_saved": bool(getattr(current_user, "hardcover_token", None)),
+            "sends_progress": bool(config.hardcover_sync_enabled()),
+        } if hardcover else None,
     }
     payload.update(user_library.mode_payload(current_user))
     return payload
@@ -135,12 +148,15 @@ def get_account():
 
 @api_v1.route("/account/library-mode", methods=["POST"])
 def update_library_mode():
-    """Switch this account between monolibrary and personal-library modes."""
+    """Switch this account's library mode, or whether new books join My Library."""
     guard = _require_real_user()
     if guard:
         return guard
     data = request.get_json(silent=True) or {}
-    mode = data.get("mode")
+    auto_add = data.get("auto_add_new_books")
+    if auto_add is not None and not isinstance(auto_add, bool):
+        return _err("invalid_request", "auto_add_new_books must be true or false", 400)
+    mode = data.get("mode", None if auto_add is None else user_library.mode_for_user(current_user))
     if mode not in constants.LIBRARY_MODES:
         return _err(
             "invalid_library_mode",
@@ -154,7 +170,11 @@ def update_library_mode():
             403,
         )
     try:
-        user_library.set_library_mode(current_user, mode)
+        user_library.set_library_mode(current_user, mode, commit=False)
+        if auto_add is not None:
+            user_library.set_auto_add(current_user, auto_add)
+            user_library.end_rule(current_user)
+        ub.session.commit()
     except user_library.UserLibraryError as ex:
         ub.session.rollback()
         return _err("library_mode_rejected", str(ex), 409)
@@ -182,14 +202,15 @@ def update_profile():
     # on a real 0 -> 1 transition (classic /me form parity, cps/web.py).
     kobo_shelves_was_on = bool(getattr(current_user, "kobo_only_shelves_sync", 0))
 
+    email_to_confirm = None
     try:
         if "email" in data:
             new_email = valid_email(data.get("email") or "")
             if not new_email:
                 return _err("invalid_request", "Email can't be empty", 400)
-            if new_email != current_user.email:
-                # check_email raises if the address is already taken
-                current_user.email = check_email(new_email, current_user.id)
+            # Raises if the address is already taken. Returns it when the new
+            # address has to be confirmed first (#3048).
+            email_to_confirm = change_own_email(current_user, new_email)
         if "kindle_mail" in data:
             current_user.kindle_mail = valid_email(data.get("kindle_mail") or "")
         if "kindle_mail_subject" in data:
@@ -252,7 +273,63 @@ def update_profile():
     if needs_shelf_reconciliation(kobo_shelves_was_on, current_user.kobo_only_shelves_sync):
         reconcile_shelves_safely(current_user.id)
 
+    if email_to_confirm:
+        send_code(current_user, email_to_confirm)
     return jsonify(_serialize_account())
+
+
+@api_v1.route("/account/email-code", methods=["POST"])
+def confirm_new_email():
+    """Switch to the new address once its emailed code is typed (#3048)."""
+    guard = _require_real_user()
+    if guard:
+        return guard
+    code = (request.get_json(silent=True) or {}).get("code")
+    if not isinstance(code, str):
+        return _err("invalid_request", "The code must be text", 400)
+    try:
+        apply_code(current_user, code)
+    except Exception as ex:  # validators raise generic Exception with a message
+        ub.session.rollback()
+        return _err("invalid_request", str(ex), 400)
+    try:
+        ub.session.commit()
+    except Exception as ex:
+        ub.session.rollback()
+        return _err("db_error", "Could not save profile: %s" % ex, 500)
+    return jsonify(_serialize_account())
+
+
+@api_v1.route("/account/hardcover-key", methods=["POST"])
+def update_hardcover_key():
+    """Save this user's own Hardcover API key, or remove it when empty.
+
+    Hardcover is asked first, so a mistyped or expired key is refused here
+    rather than failing silently at the next sync. If Hardcover can't be
+    reached the key is kept and ``checked`` is false.
+    """
+    guard = _require_real_user()
+    if guard:
+        return guard
+    if not hardcover:
+        return _err("unavailable", "Hardcover is not available on this server", 409)
+    key = (request.get_json(silent=True) or {}).get("key")
+    if not isinstance(key, str) or len(key) > 4096:
+        return _err("invalid_request", "The key must be text", 400)
+    # Hardcover's page copies it as "Bearer ey...".
+    key = re.sub(r"^bearer\s+", "", key.strip(), flags=re.IGNORECASE)
+    checked = None
+    if key:
+        checked = parallel.run_blocking(lambda: hardcover.token_status(key))["valid"]
+        if checked is False:
+            return _err("key_rejected", "Hardcover did not accept this key", 400)
+    current_user.hardcover_token = key or None
+    try:
+        ub.session.commit()
+    except Exception as ex:
+        ub.session.rollback()
+        return _err("db_error", "Could not save the key: %s" % ex, 500)
+    return jsonify({"key_saved": bool(key), "checked": bool(checked)})
 
 
 @api_v1.route("/account/password", methods=["POST"])
@@ -263,12 +340,23 @@ def change_password():
     if not (current_user.role_passwd() or current_user.role_admin()):
         return _err("forbidden", "You are not allowed to change your password", 403)
 
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return _err("invalid_request", "Expected a JSON object", 400)
     current_password = data.get("current_password") or ""
-    new_password = data.get("new_password") or ""
+    new_password = data.get("new_password")
+    # Even with the optional complexity policy off, a first password must
+    # be a real credential. Never hash a missing field as an empty password.
+    if not isinstance(new_password, str) or not new_password.strip():
+        return _err("invalid_request", "A new password is required", 400)
+    if not isinstance(current_password, str):
+        return _err("invalid_request", "Invalid current password", 400)
 
     # Verify the current password — never let a session change the password blind.
-    if not current_user.password or not check_password_hash(current_user.password, current_password):
+    # An account with no password at all (reverse-proxy auto-create, #2572) has
+    # nothing to verify, so its signed-in session may set the first one, as the
+    # classic profile page already allows.
+    if current_user.password and not check_password_hash(current_user.password, current_password):
         return _err("invalid_credentials", "Current password is incorrect", 400)
 
     try:
@@ -277,6 +365,7 @@ def change_password():
         return _err("invalid_request", str(ex), 400)
 
     current_user.password = generate_password_hash(validated)
+    sign_ins.end_others(current_user.id)
     try:
         ub.session.commit()
     except Exception as ex:
@@ -328,6 +417,39 @@ def revoke_app_password(app_password_id):
     return "", 204
 
 
+@api_v1.route("/account/sign-ins")
+def list_sign_ins():
+    guard = _require_real_user()
+    if guard:
+        return guard
+    response = jsonify({"sign_ins": sign_ins.listing(current_user.id)})
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+@api_v1.route("/account/sign-ins/<int:sign_in_id>/end", methods=["POST"])
+def end_sign_in(sign_in_id):
+    return _end_sign_ins(lambda: sign_ins.end(current_user.id, sign_in_id))
+
+
+@api_v1.route("/account/sign-ins/end-others", methods=["POST"])
+def end_other_sign_ins():
+    return _end_sign_ins(lambda: sign_ins.end_others(current_user.id))
+
+
+def _end_sign_ins(end):
+    guard = _require_real_user()
+    if guard:
+        return guard
+    try:
+        end()  # One that is gone already is signed out, which is what was asked.
+        ub.session.commit()
+    except Exception as ex:
+        ub.session.rollback()
+        return _err("db_error", "Could not sign out: %s" % ex, 500)
+    return "", 204
+
+
 @api_v1.route("/account/sidebar", methods=["POST"])
 def update_sidebar():
     """Fork #585 v2 — the logged-in user customizes their own sidebar from the
@@ -336,8 +458,9 @@ def update_sidebar():
     Body (both keys optional): ``{"visibility": {key: bool}, "order": [key,...]}``.
       * ``visibility`` flips the user's ``sidebar_view`` bitmask — the SAME
         per-user store the classic UI + OPDS honour, so a toggle here also
-        reflects in the classic UI (one config, by design). Keys must be known
-        (``SIDEBAR_VISIBILITY_BITS``); unknown → 400.
+        reflects in the classic UI (one config, by design). ``smart_shelves``
+        exists only here and is kept in ``view_settings['sidebar']``. Unknown
+        keys → 400.
       * ``order`` persists into ``view_settings['sidebar']['order']`` (per-user,
         no schema change — same mechanism as shelf reorder #237). Must be a list
         of known, unique orderable keys (``ORDERABLE_SIDEBAR_KEYS``); anything
@@ -360,7 +483,7 @@ def update_sidebar():
         if not isinstance(visibility, dict):
             return _err("invalid_request", "visibility must be an object", 400)
         for key in visibility:
-            if key not in SIDEBAR_VISIBILITY_BITS:
+            if key not in SIDEBAR_VISIBILITY_BITS and key != "smart_shelves":
                 return _err("invalid_request", "Unknown sidebar key: %s" % key, 400)
 
     if order is not None:
@@ -379,6 +502,9 @@ def update_sidebar():
         if visibility is not None:
             view = int(current_user.sidebar_view or 0)
             for key, on in visibility.items():
+                if key == "smart_shelves":
+                    current_user.set_view_property("sidebar", "hide_smart_shelves", not on)
+                    continue
                 bit = SIDEBAR_VISIBILITY_BITS[key]
                 if on:
                     view |= bit

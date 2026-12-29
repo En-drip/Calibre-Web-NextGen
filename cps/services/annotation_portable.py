@@ -33,11 +33,14 @@ from .annotation_types import to_storage_type
 
 log = logger.create()
 
-_VALID_SOURCES = {"kobo", "webreader", "koreader", "textquote", "crosspoint"}
+_VALID_SOURCES = {"kobo", "webreader", "koreader", "textquote", "crosspoint", "calibre", "clippings"}
 # Sources a pushed payload may create. ``crosspoint`` rows are made only by the
 # CrossPoint clippings route, with the layout sidecar the firmware needs back
-# (progress_syncing/protocols/crosspoint_clippings).
-_PUSH_SOURCES = _VALID_SOURCES - {"crosspoint"}
+# (progress_syncing/protocols/crosspoint_clippings), and ``calibre`` rows only
+# by the import from the library's metadata.db (services/calibre_annotations),
+# ``clippings`` rows by that from a Kindle's file (services/clippings).
+ECHO_ONLY_SOURCES = frozenset({"crosspoint", "calibre", "clippings"})
+_PUSH_SOURCES = _VALID_SOURCES - ECHO_ONLY_SOURCES
 # Sources whose client names a highlight by its words: the stored quote goes
 # back to that client unchanged.
 QUOTE_SOURCES = frozenset({"textquote", "crosspoint"})
@@ -50,9 +53,9 @@ def validate_portable_payload(payload, *, book_uuid=None, existing_source=None) 
     """
     if not isinstance(payload, dict):
         return None  # non-object entries are deliberately counted as skipped
-    echoed_crosspoint = (payload.get("source") == "crosspoint"
-                        and existing_source == "crosspoint")
-    if "source" in payload and payload.get("source") not in _PUSH_SOURCES and not echoed_crosspoint:
+    source = payload.get("source")
+    echoed = existing_source in ECHO_ONLY_SOURCES and source == existing_source
+    if "source" in payload and source not in _PUSH_SOURCES and not echoed:
         return "source must be one of: " + ", ".join(sorted(_PUSH_SOURCES))
     for field in ("annotation_id", "highlighted_text", "note_text", "color",
                   "content_id", "context_string", "position_type",
@@ -259,6 +262,8 @@ def apply_portable(payload, *, user_id, book, session, commit,
 
     anchor_before = _anchor(row)
 
+    content_before = (row.highlighted_text, row.note_text, row.highlight_color)
+
     # Content fields (only overwrite when present in the payload).
     if "highlighted_text" in payload:
         row.highlighted_text = payload.get("highlighted_text")
@@ -358,6 +363,11 @@ def apply_portable(payload, *, user_id, book, session, commit,
     # was invisible to a client comparing revisions, and Kobo replayed the
     # sidecar it held from before the edit (kobo_annotation_authority).
     row.server_modified_at = now
+    if origin_device_id is not None and (
+            created or action == "deleted"
+            or (row.highlighted_text, row.note_text, row.highlight_color) != content_before):
+        # Not for a filled-in anchor: that must not hide who last edited it.
+        row.last_editor_device_id = origin_device_id
     if not created:
         row.content_revision = (row.content_revision or 1) + 1
     try:
