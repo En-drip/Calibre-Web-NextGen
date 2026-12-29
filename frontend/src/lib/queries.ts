@@ -459,6 +459,8 @@ export function useGroupedSeriesBooks(q: GroupedSeriesBooksQuery) {
     queryFn: ({ signal }) => apiGet<GroupedSeriesBooksResponse>(
       `/api/v1/library/grouped/series/${seriesId}?${params.toString()}`, { signal },
     ),
+    // An open series keeps its cards while a library change is fetched.
+    placeholderData: keepPreviousData,
     enabled,
     retry: false,
   });

@@ -112,7 +112,6 @@
   font-size: var(--fs-xs);
   font-weight: var(--fw-semi);
   line-height: 1.2;
-  backdrop-filter: blur(4px);
   pointer-events: none;
 }
 
@@ -219,7 +218,13 @@
   font-size: var(--fs-sm);
 }
 
-.loadingBox {
-  grid-column: 1 / -1;
-  padding: var(--sp-4) 0;
+/* Only a slow answer shows the spinner. */
+.pending {
+  display: inline-flex;
+  animation: showPending 1ms linear 150ms both;
+}
+
+@keyframes showPending {
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
